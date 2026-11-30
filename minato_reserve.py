@@ -14,6 +14,7 @@ from pathlib import Path
 
 import requests
 from requests.adapters import HTTPAdapter
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 try:
@@ -44,9 +45,16 @@ parsed_base = urllib.parse.urlparse(BASE_URL)
 ORIGIN_URL = f"{parsed_base.scheme}://{parsed_base.netloc}" if BASE_URL else ""
 
 INDEX_URL = f"{BASE_URL}/index.jsp"
+LOGIN_PAGE_URL = f"{BASE_URL}/rsvWTransUserLoginAction.do"
+LOGIN_URL = f"{BASE_URL}/rsvWUserAttestationLoginAction.do"
+LOGOUT_URL = f"{BASE_URL}/rsvWTransUserAttestationEndAction.do"
+
 SEARCH_URL = f"{BASE_URL}/rsvWOpeInstSrchVacantAction.do"
 DAILY_URL = f"{BASE_URL}/rsvWOpeUnreservedDailyAction.do"
 AJAX_URL = f"{BASE_URL}/rsvWOpeUnreservedSearchAjaxAction.do"
+
+USER_ID = clean_env("RSV_USER_ID") or clean_env("MINATO_USER_ID")
+PASSWORD = clean_env("RSV_PASSWORD") or clean_env("MINATO_PASSWORD")
 
 SLACK_WEBHOOK_URL = extract_clean_url(
     clean_env("SLACK_WEBHOOK_URL") or clean_env("TLSLACK_WEBHOOK_URL")
@@ -76,6 +84,35 @@ JST = timezone(timedelta(hours=9))
 def is_japanese_holiday(d: date) -> bool:
     if jpholiday is not None:
         return bool(jpholiday.is_holiday(d))
+    return False
+
+
+def is_allowed_by_time_and_day(slot: dict) -> bool:
+    """
+    平日の予約前提条件: 18:00 以降の枠のみ
+    ※土日祝は時間帯制限なし
+    """
+    use_ymd = str(slot.get("useYmd", "")).strip()
+    if len(use_ymd) != 8 or not use_ymd.isdigit():
+        return False
+    d = date(int(use_ymd[:4]), int(use_ymd[4:6]), int(use_ymd[6:8]))
+    wd = d.weekday()  # 月=0 .. 金=4, 土=5, 日=6
+    if wd in (5, 6) or is_japanese_holiday(d):
+        return True
+
+    s_time = str(slot.get("sTime", "")).strip()
+    digits = "".join(ch for ch in s_time if ch.isdigit())
+    if len(digits) >= 3:
+        hhmm = int(digits[:4].ljust(4, "0"))
+        if hhmm >= 1800:
+            return True
+
+    s_jtime = str(slot.get("sJTime2", "")).strip()
+    if ":" in s_jtime:
+        hour_part = s_jtime.split(":", 1)[0].strip()
+        if hour_part.isdigit() and int(hour_part) >= 18:
+            return True
+
     return False
 
 
@@ -138,6 +175,15 @@ def send_slack(text: str):
             log(f"【エラー】Slack送信失敗 (HTTP {res.status_code}): {res.text}")
     except Exception as e:
         log(f"【エラー】Slack通信例外: {e}")
+
+
+def summarize_html(html: str) -> str:
+    if not html:
+        return "(空レスポンス)"
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    return f"title='{title}' / text='{body_text[:120]}'"
 
 
 def is_target_school(name: str) -> bool:
@@ -255,6 +301,8 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
                     continue
                 if not is_target_school(slot.get("bcdNm", "")):
                     continue
+                if not is_allowed_by_time_and_day(slot):
+                    continue
                 slot_key = (use_ymd, str(slot.get("bcd", "")), str(slot.get("icd", "")), str(slot.get("sTime", "")))
                 if slot_key in seen_slot_keys:
                     continue
@@ -270,18 +318,67 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
     return detected_slots
 
 
+def login_requests(session: requests.Session) -> tuple[bool, str]:
+    log("▶ [requests] 認証ログインを実行します...")
+    if not USER_ID or not PASSWORD:
+        msg = "ログイン失敗（IDまたはパスワードが空）"
+        log(f"=> {msg}")
+        return False, msg
+
+    try:
+        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
+        r.encoding = "cp932"
+        soup = BeautifulSoup(r.text, "html.parser")
+        jkey_tag = soup.find("input", {"name": "loginJKey"})
+        login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
+
+        payload = [
+            ("userId", USER_ID),
+            ("password", PASSWORD),
+            ("fcflg", ""),
+            ("displayNo", "pawab2100"),
+            ("loginJKey", login_jkey),
+        ]
+        for ch in PASSWORD:
+            payload.append(("loginCharPass", ch))
+
+        r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
+        r_auth.encoding = "cp932"
+
+        if "ログアウト" in r_auth.text:
+            msg = "ログイン成功"
+            log(f"=> ★ {msg}")
+            return True, msg
+
+        info = summarize_html(r_auth.text)
+        msg = f"ログイン失敗（{info}）"
+        log(f"=> {msg}")
+        return False, msg
+    except Exception as e:
+        msg = f"ログイン失敗（通信例外: {e}）"
+        log(f"=> {msg}")
+        return False, msg
+
+
+def logout_requests(session: requests.Session):
+    try:
+        session.post(LOGOUT_URL, data={"displayNo": "pawab2000"}, timeout=5)
+        log("=> ログアウト完了（セッション破棄）")
+    except Exception:
+        pass
+
+
 def main():
     if not BASE_URL or not ALL_SCHOOLS:
         log("【エラー】必須環境変数（MINATO_BASE_URL / MINATO_ALL_SCHOOLS）が未設定です。")
-        send_slack("🚨 *【港区 設定エラー】*\n必須環境変数（`MINATO_BASE_URL` または `MINATO_ALL_SCHOOLS`）が未設定です。")
         sys.exit(1)
 
     windows, start_ymd, max_ymd = get_search_windows()
     start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
     max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
 
-    log("=== 港区学校施設 空き枠巡回通知ボット 起動 ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+    log("=== 港区学校施設 巡回＆通知ボット 起動 ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 平日: 18:00以降 / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
 
     if not windows:
         return
@@ -295,12 +392,16 @@ def main():
         "Origin": ORIGIN_URL,
     })
 
+    logged_in = False
     try:
         session.get(INDEX_URL, timeout=8)
         slots = scan_all_districts(session, windows, start_ymd, max_ymd)
+
         if not slots:
             log("=> 全地区で対象枠はありませんでした。")
             return
+
+        logged_in, login_result_text = login_requests(session)
 
         lines = []
         for rank, s in enumerate(slots, 1):
@@ -313,7 +414,12 @@ def main():
             log(f"  {line}")
             lines.append(f"• {line}")
 
-        send_slack(f"🏸 *【港区 空き枠検知（全 {len(slots)} 件）】*\n" + "\n".join(lines))
+        slack_text = (
+            f"🏸 *【港区 空き枠検知（全 {len(slots)} 件）】*\n"
+            f"• *ログイン結果*: {login_result_text}\n\n"
+            + "\n".join(lines)
+        )
+        send_slack(slack_text)
 
     except Exception as e:
         tb_short = "".join(traceback.format_exc().splitlines()[-4:])
@@ -326,6 +432,8 @@ def main():
         )
         raise
     finally:
+        if logged_in:
+            logout_requests(session)
         log("=== 巡回処理 終了 ===")
 
 
