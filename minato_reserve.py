@@ -121,34 +121,6 @@ def is_japanese_holiday(d: date) -> bool:
     return False
 
 
-def is_allowed_by_time_and_day(slot: dict) -> bool:
-    """
-    平日の予約前提条件: 18:00 以降の枠のみ
-    ※土日祝は時間帯制限なし
-    """
-    use_ymd = str(slot.get("useYmd", "")).strip()
-    if len(use_ymd) != 8 or not use_ymd.isdigit():
-        return False
-    d = date(int(use_ymd[:4]), int(use_ymd[4:6]), int(use_ymd[6:8]))
-    wd = d.weekday()  # 月=0 .. 金=4, 土=5, 日=6
-    if wd in (5, 6) or is_japanese_holiday(d):
-        return True
-
-    s_time = str(slot.get("sTime", "")).strip()
-    digits = "".join(ch for ch in s_time if ch.isdigit())
-    if len(digits) >= 3:
-        hhmm = int(digits[:4].ljust(4, "0"))
-        return True
-
-    s_jtime = str(slot.get("sJTime2", "")).strip()
-    if ":" in s_jtime:
-        hour_part = s_jtime.split(":", 1)[0].strip()
-        if hour_part.isdigit() and int(hour_part) >= 18:
-            return True
-
-    return False
-
-
 def get_weekday_priority(ymd_str: str) -> int:
     """
     曜日優先順位:
@@ -236,6 +208,25 @@ def summarize_html(html: str) -> str:
     body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
     snippet = body_text[:150]
     return f"title='{title}' / text='{snippet}'"
+
+
+def extract_auth_error_detail(html: str) -> str:
+    """認証失敗画面からエラーメッセージやフォーム要素名を抽出"""
+    if not html:
+        return "(空レスポンス)"
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    msgs = []
+    for el in soup.find_all(["p", "div", "span", "li", "label"]):
+        txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
+        if not txt or len(txt) > 160:
+            continue
+        if any(k in txt for k in ["エラー", "失敗", "一致", "ロック", "入力", "認証", "期限", "不正", "無効"]):
+            if "対応ブラウザ" not in txt and txt not in msgs:
+                msgs.append(txt)
+    input_names = [t.get("name") for t in soup.find_all("input") if t.get("name")]
+    msg_str = " / ".join(msgs[:3]) if msgs else "(明示エラー文なし)"
+    return f"title='{title}' | msgs='{msg_str}' | inputs={input_names}"
 
 
 def is_home_screen(html: str) -> bool:
@@ -419,10 +410,6 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
                 if not is_target_school(mansion):
                     continue
 
-                # 平日18:00以降の条件チェック（土日祝は制限なし）
-                if not is_allowed_by_time_and_day(slot):
-                    continue
-
                 slot_key = (use_ymd, str(slot.get("bcd", "")), str(slot.get("icd", "")), str(slot.get("sTime", "")))
                 if slot_key in seen_slot_keys:
                     continue
@@ -461,27 +448,51 @@ def is_authenticated_html(html: str) -> bool:
 
 
 def login_with_account(session: requests.Session, account_label: str, user_id: str, password: str) -> bool:
-    log(f"▶ [{account_label}] 認証ログインを実行します...")
+    log(f"▶ [{account_label}] 認証ログインを実行します... (id_len={len(user_id)}, pw_len={len(password)})")
+
+    if not user_id or not password:
+        log(f"=> 【{account_label} ログイン失敗】IDまたはパスワードが空です。")
+        send_slack(
+            f"🚨 *【港区 認証ログイン失敗】*\n"
+            f"• *アカウント*: {account_label}\n"
+            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"• *理由*: IDまたはパスワードが空です（環境変数名を確認してください）。"
+        )
+        return False
 
     try:
-        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=8)
+        login_headers = {
+            "Referer": LOGIN_PAGE_URL,
+            "Origin": ORIGIN_URL,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "Mozilla/5.0"
+        }
+
+        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, headers=login_headers, timeout=8)
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
 
-        jkey_tag = soup.find("input", {"name": "loginJKey"})
-        login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
+        page_inputs = {
+            tag.get("name"): tag.get("value", "")
+            for tag in soup.find_all("input")
+            if tag.get("name") and tag.get("type", "").lower() not in ["button", "submit", "reset", "image"]
+        }
+        login_jkey = page_inputs.get("loginJKey", "")
+        page_disp_no = page_inputs.get("displayNo") or "pawab2100"
 
-        payload = [
+        payload = list(page_inputs.items())
+        payload = [(k, v) for k, v in payload if k not in ("userId", "password", "loginCharPass", "displayNo", "loginJKey")]
+        payload.extend([
             ("userId", user_id),
             ("password", password),
-            ("fcflg", ""),
-            ("displayNo", "pawab2100"),
+            ("fcflg", page_inputs.get("fcflg", "")),
+            ("displayNo", page_disp_no),
             ("loginJKey", login_jkey),
-        ]
+        ])
         for ch in password:
             payload.append(("loginCharPass", ch))
 
-        r_auth = session.post(LOGIN_URL, data=payload, timeout=8)
+        r_auth = session.post(LOGIN_URL, data=payload, headers=login_headers, timeout=8)
         r_auth.encoding = "cp932"
 
         if is_authenticated_html(r_auth.text):
@@ -494,13 +505,13 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
             log(f"=> ★ [{account_label}] ログイン成功（トップ遷移確認）！")
             return True
 
-        resp_info = summarize_html(r_auth.text)
-        log(f"=> 【{account_label} ログイン失敗】認証できませんでした ({resp_info})。")
+        detail = extract_auth_error_detail(r_auth.text)
+        log(f"=> 【{account_label} ログイン失敗】認証できませんでした ({detail})。")
         send_slack(
             f"🚨 *【港区 認証ログイン失敗】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *応答情報*: `{resp_info}`"
+            f"• *詳細*: `{detail}`"
         )
         return False
 
@@ -774,7 +785,7 @@ def main():
     max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
 
     log("=== 港区学校施設 高速巡回ボット 起動（平日18時以降・2アカウント分散版） ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 平日: 18:00以降 / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 曜日制限: なし / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
 
     if not windows:
         return
