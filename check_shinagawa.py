@@ -9,7 +9,7 @@ import time
 import calendar
 import argparse
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
 
 import requests
@@ -17,14 +17,42 @@ from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
+try:
+    import jpholiday
+except ImportError:
+    jpholiday = None
+
 load_dotenv()
 
-# ==================== 環境変数・設定読込 ====================
-def parse_csv_env(key: str) -> list[str]:
-    val = os.getenv(key, "")
-    return [x.strip() for x in val.split(",") if x.strip()]
 
-BASE_URL = os.getenv("SHINAGAWA_BASE_URL", "").rstrip("/")
+# ==================== 環境変数・設定読込 ====================
+def clean_env(key: str, default: str = "") -> str:
+    """環境変数の前後空白および誤って含まれた引用符を除去"""
+    return os.getenv(key, default).strip().strip('"').strip("'").strip()
+
+
+def extract_clean_url(raw_val: str) -> str:
+    """Markdownリンクや引用符が混入していても純粋な https://... のみを抽出"""
+    val = raw_val.strip().strip('"').strip("'").strip()
+    m = re.search(r'https?://[^\s\]\)\>"\']+', val)
+    if m:
+        return m.group(0).rstrip("/")
+    return val.rstrip("/")
+
+
+def normalize_base_url(key: str) -> str:
+    url = extract_clean_url(clean_env(key))
+    if url and not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    return url
+
+
+def parse_csv_env(key: str) -> list[str]:
+    val = clean_env(key)
+    return [x.strip().strip('"').strip("'").strip() for x in val.split(",") if x.strip().strip('"').strip("'").strip()]
+
+
+BASE_URL = normalize_base_url("SHINAGAWA_BASE_URL")
 parsed_base = urllib.parse.urlparse(BASE_URL)
 ORIGIN_URL = f"{parsed_base.scheme}://{parsed_base.netloc}" if BASE_URL else ""
 
@@ -41,19 +69,18 @@ RESERVE_APPLY_URL = f"{BASE_URL}/rsvWOpeReservedApplyAction.do"
 RESERVE_AGREEMENT_URL = f"{BASE_URL}/rsvWInstUseruleRsvApplyAction.do"
 RESERVE_CONFIRM_URL = f"{BASE_URL}/rsvWInstRsvApplyAction.do"
 
-USER_ID = os.getenv("SHINAGAWA_USER_ID", "")
-PASSWORD = os.getenv("SHINAGAWA_PASSWORD", "")
+USER_ID = clean_env("SHINAGAWA_USER_ID")
+PASSWORD = clean_env("SHINAGAWA_PASSWORD")
 
 # Slack Incoming Webhook 設定
-SLACK_WEBHOOK_URL = os.getenv("TLSLACK_WEBHOOK_URL", "")
+SLACK_WEBHOOK_URL = extract_clean_url(clean_env("SLACK_WEBHOOK_URL"))
 
 # 学校リスト（Secrets / 環境変数から読込）
-TIER1_SCHOOLS = parse_csv_env("SHINAGAWA_TIER1_SCHOOLS")       # 第一梯隊（最優先グループ）
-TIER2_SCHOOLS = parse_csv_env("SHINAGAWA_TIER2_SCHOOLS")       # 第二梯隊（指定順位通り）
+TIER1_SCHOOLS = parse_csv_env("SHINAGAWA_TIER1_SCHOOLS")           # 第一梯隊（最優先グループ）
+TIER2_SCHOOLS = parse_csv_env("SHINAGAWA_TIER2_SCHOOLS")           # 第二梯隊（指定順位通り）
 EXCLUDE_SCHOOLS = set(parse_csv_env("SHINAGAWA_EXCLUDE_SCHOOLS"))  # 絶対除外校
 
 TARGET_DAYS = "31"
-TARGET_WEEKDAYS = "3,5,6,7,9"           # 水,金,土,日,祝
 TARGET_PURPOSE = "31000000_31010600"   # バドミントン
 APPLY_NUM = "10"
 
@@ -74,6 +101,38 @@ JST = timezone(timedelta(hours=9))
 def is_maintenance_time() -> bool:
     """JST 00:00 〜 04:59 のシステムメンテナンス時間帯か判定"""
     return 0 <= datetime.now(JST).hour < 5
+
+
+def is_japanese_holiday(d: date) -> bool:
+    """祝日判定（jpholiday 利用可能時はそちらを使用）"""
+    if jpholiday is not None:
+        return bool(jpholiday.is_holiday(d))
+    return False
+
+
+def get_weekday_priority(ymd_str: str) -> int:
+    """
+    曜日優先順位:
+      土(0) -> 日(1) -> 祝(2) -> 水(3) -> 金(4) -> 木(5) -> 火(6) -> 月(7)
+    """
+    if len(ymd_str) != 8 or not ymd_str.isdigit():
+        return 99
+    d = date(int(ymd_str[:4]), int(ymd_str[4:6]), int(ymd_str[6:8]))
+    wd = d.weekday()
+    if wd == 5:
+        return 0
+    if wd == 6:
+        return 1
+    if is_japanese_holiday(d):
+        return 2
+    weekday_rank = {
+        2: 3,  # 水
+        4: 4,  # 金
+        3: 5,  # 木
+        1: 6,  # 火
+        0: 7,  # 月
+    }
+    return weekday_rank.get(wd, 99)
 
 
 def get_search_windows() -> tuple[list[tuple[str, str]], str, str, bool]:
@@ -136,8 +195,8 @@ def get_school_rank(mansion: str) -> int | None:
     """
     学校ランク判定:
       - 除外校または対象外: None
-      - 第一梯隊 (9校): 0 (最優先)
-      - 第二梯隊 (8校): 1 〜 8 (環境変数定義順)
+      - 第一梯隊: 0 (最優先)
+      - 第二梯隊: 1 〜 N (環境変数定義順)
     """
     clean_name = mansion.strip()
     if not clean_name:
@@ -161,10 +220,12 @@ def get_school_rank(mansion: str) -> int | None:
 
 
 def get_slot_priority(slot: dict) -> tuple:
+    """優先度ソート: (学校ランク昇順, 曜日優先度[土日祝水金木火月], 利用日昇順, 開始時刻昇順)"""
     rank = slot.get("_priority_rank", 999)
     use_date = str(slot.get("useYmd", "99999999"))
+    wd_prio = get_weekday_priority(use_date)
     start_time = str(slot.get("sTime", "9999"))
-    return (rank, use_date, start_time)
+    return (rank, wd_prio, use_date, start_time)
 
 
 def sort_time_options_by_duration(options: list[tuple[str, str]]) -> list[tuple[str, str, int]]:
@@ -239,11 +300,12 @@ def fetch_all_slots_paged(session: requests.Session, form_data: dict, limit_max:
 
 
 def search_district_slots(session: requests.Session, area_bcd: str, daystart: str, days: str) -> list[dict]:
+    # 曜日制限なし（dayofweek パラメータを送信しない）
     search_payload = [
         ("date", "4"),
         ("daystart", daystart),
         ("days", days),
-        ("dayofweekClearFlg", "0"),
+        ("dayofweekClearFlg", "1"),
         ("timezoneClearFlg", "0"),
         ("selectAreaBcd", area_bcd),
         ("selectIcd", ""),
@@ -251,8 +313,6 @@ def search_district_slots(session: requests.Session, area_bcd: str, daystart: st
         ("displayNo", "pawab2000"),
         ("displayNoFrm", "pawab2000"),
     ]
-    for w in TARGET_WEEKDAYS.split(","):
-        search_payload.append(("dayofweek", w))
 
     session.post(SEARCH_URL, data=search_payload, timeout=10)
 
@@ -367,7 +427,7 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         ("date", "4"),
         ("daystart", slot_daystart),
         ("days", TARGET_DAYS),
-        ("dayofweekClearFlg", "0"),
+        ("dayofweekClearFlg", "1"),
         ("timezoneClearFlg", "0"),
         ("selectAreaBcd", area_bcd),
         ("selectIcd", ""),
@@ -375,8 +435,6 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         ("displayNo", "pawab2000"),
         ("displayNoFrm", "pawab2000"),
     ]
-    for w in TARGET_WEEKDAYS.split(","):
-        search_payload.append(("dayofweek", w))
 
     session.post(SEARCH_URL, data=search_payload, timeout=10)
     r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
@@ -389,7 +447,7 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         "date": "4",
         "daystart": slot_daystart,
         "days": TARGET_DAYS,
-        "dayofweekClearFlg": "0",
+        "dayofweekClearFlg": "1",
         "timezoneClearFlg": "0",
         "selectAreaBcd": area_bcd,
         "selectIcd": "",
@@ -589,8 +647,8 @@ def main():
     max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
     mode_label = "翌月末まで公開中 (20日10:00以降)" if is_next_month_open else "当月末まで (20日10:00前)"
 
-    log("=== 品川区学校施設 高速巡回ボット 起動 ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} 【{mode_label} / {len(windows)}区間】")
+    log("=== 品川区学校施設 高速巡回ボット 起動（全曜日対応・土日祝水金木火月優先） ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} 【{mode_label} / {len(windows)}区間】 / 曜日制限: なし")
     log(f"巡回地区: {', '.join(target_areas.keys())} / 第一梯隊: {len(TIER1_SCHOOLS)}校 / 第二梯隊: {len(TIER2_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
 
     if not USER_ID or not PASSWORD:
