@@ -25,8 +25,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install requests beautifulsoup4 python-dotenv playwright
-          playwright install --with-deps chromium
+          pip install requests beautifulsoup4 python-dotenv
 
       - name: Run reservation bot
         env:
@@ -37,8 +36,9 @@ jobs:
           MINATO_EXCLUDE_SCHOOLS: ${{ secrets.MINATO_EXCLUDE_SCHOOLS }}
           MINATO_PRIORITY_SCHOOLS: ${{ secrets.MINATO_PRIORITY_SCHOOLS }}
           SLACK_WEBHOOK_URL: ${{ secrets.TLSLACK_WEBHOOK_URL }}
+          
         run: |
-          python minato_reserve.py --mode playwright
+          python minato_reserve.py
 
       - name: Upload debug output
         uses: actions/upload-artifact@v4
