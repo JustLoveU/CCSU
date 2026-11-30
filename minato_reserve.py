@@ -206,8 +206,17 @@ def summarize_html(html: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
-    snippet = body_text[:180]
+    snippet = body_text[:160]
     return f"title='{title}' / text='{snippet}'"
+
+
+def is_home_screen(html: str) -> bool:
+    """ホーム画面へフォールバックしているかを判定"""
+    if not html:
+        return True
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    return "ホーム画面" in title
 
 
 def is_target_school(name: str) -> bool:
@@ -462,7 +471,8 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
         return False
 
 
-def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: str) -> str:
+def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: str) -> tuple[str, str]:
+    """予約申込・規約同意を経て予約確認HTMLを取得。戻り値: (html, step_status)"""
     slot_daystart = candidate_raw.get("_search_daystart") or (datetime.now(JST).date() + timedelta(days=START_OFFSET_DAYS)).strftime("%Y-%m-%d")
 
     search_payload = [
@@ -523,6 +533,9 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
     r_apply.encoding = "cp932"
     current_html = r_apply.text
 
+    if is_home_screen(current_html):
+        return current_html, "apply_bounced_to_home"
+
     if "利用規約" in current_html:
         soup_agree = BeautifulSoup(current_html, "html.parser")
         agree_payload = {tag.get("name"): tag.get("value", "") for tag in soup_agree.find_all("input") if tag.get("name")}
@@ -532,7 +545,10 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         r_agree.encoding = "cp932"
         current_html = r_agree.text
 
-    return current_html
+        if is_home_screen(current_html):
+            return current_html, "agreement_bounced_to_home"
+
+    return current_html, "ok"
 
 
 def build_final_payload(soup_confirm: BeautifulSoup, target_time_val: str, target_time_text: str) -> dict:
@@ -597,23 +613,30 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
     date_str = f"{use_date[:4]}-{use_date[4:6]}-{use_date[6:8]}"
     time_str = f"{candidate_raw.get('sJTime2', '')}〜{candidate_raw.get('eJTime2', '')}"
     slot_info = f"{date_str} {time_str} | {mansion} ({facility})"
+    raw_meta = (
+        f"useYmd={candidate_raw.get('useYmd')}, bcd={candidate_raw.get('bcd')}, "
+        f"icd={candidate_raw.get('icd')}, tZoneNo={candidate_raw.get('tZoneNo')}, "
+        f"sTime={candidate_raw.get('sTime')}, eTime={candidate_raw.get('eTime')}"
+    )
 
     log(f"★ [{account_label}] 予約手続きを開始: {slot_info}")
+    log(f"   [raw] {raw_meta}")
 
     if not AUTO_BOOK:
         log("【安全確認モード】AUTO_BOOK=False のため予約確定POSTはスキップします。")
         return False
 
-    confirm_html = get_confirm_page(session, candidate_raw, area_bcd)
+    confirm_html, step_status = get_confirm_page(session, candidate_raw, area_bcd)
     (OUTPUT_DIR / f"confirm_{idx_tag}.html").write_text(confirm_html, encoding="utf-8", errors="replace")
 
-    if "確認" not in confirm_html and "予約" not in confirm_html:
+    if step_status != "ok" or ("確認" not in confirm_html and "予約" not in confirm_html):
         info = summarize_html(confirm_html)
-        log(f"【エラー】『{mansion}』の予約確認画面へ進めませんでした ({info})。")
+        log(f"【エラー】『{mansion}』の申込/確認遷移で停止 (step={step_status} / {info})。")
         send_slack(
             f"⚠️ *【港区 予約画面遷移エラー】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *対象*: {slot_info}\n"
+            f"• *段階*: `{step_status}`\n"
             f"• *画面情報*: `{info}`"
         )
         return False
@@ -794,7 +817,6 @@ def main():
                 log("=> 対象枠がすべて完了したためループを終了します。")
                 break
 
-            # 確定数または試行数が前半枠数を超えたら後半アカウントへ切替
             progress_idx = max(booked_count, attempted_count)
             desired_acc_idx = first_idx if progress_idx < first_half_count else second_idx
             if desired_acc_idx in failed_acc_indices:
