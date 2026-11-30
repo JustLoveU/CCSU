@@ -6,7 +6,6 @@ import sys
 import re
 import json
 import time
-import random
 import calendar
 import traceback
 import urllib.parse
@@ -68,15 +67,8 @@ RESERVE_APPLY_URL = f"{BASE_URL}/rsvWOpeReservedApplyAction.do"
 RESERVE_AGREEMENT_URL = f"{BASE_URL}/rsvWInstUseruleRsvApplyAction.do"
 RESERVE_CONFIRM_URL = f"{BASE_URL}/rsvWInstRsvApplyAction.do"
 
-# アカウント設定（第1・第2アカウント）
-USER_ID_1 = clean_env("RSV_USER_ID") or clean_env("MINATO_USER_ID")
-PASSWORD_1 = clean_env("RSV_PASSWORD") or clean_env("MINATO_PASSWORD")
-USER_ID_2 = clean_env("RSV_USER_ID2") or clean_env("MINATO_USER_ID2")
-PASSWORD_2 = (
-    clean_env("RSV_PASSWORD2")
-    or clean_env("MINATO_PASSWORD2")
-    or PASSWORD_1
-)
+USER_ID = clean_env("RSV_USER_ID") or clean_env("MINATO_USER_ID")
+PASSWORD = clean_env("RSV_PASSWORD") or clean_env("MINATO_PASSWORD")
 
 # Slack Incoming Webhook 設定
 SLACK_WEBHOOK_URL = extract_clean_url(clean_env("SLACK_WEBHOOK_URL"))
@@ -202,19 +194,6 @@ def summarize_html(html: str) -> str:
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
     return f"title='{title}' / text='{body_text[:150]}'"
-
-
-def resolve_form_action_url(form_tag, fallback_url: str) -> str:
-    if not form_tag:
-        return fallback_url
-    action = (form_tag.get("action") or "").strip()
-    if not action:
-        return fallback_url
-    if action.startswith("http://") or action.startswith("https://"):
-        return action
-    if action.startswith("/"):
-        return f"{ORIGIN_URL}{action}"
-    return urllib.parse.urljoin(f"{BASE_URL}/", action)
 
 
 def is_target_school(name: str) -> bool:
@@ -393,99 +372,56 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
     return detected_slots
 
 
-def is_authenticated_html(html: str) -> bool:
-    return bool(html and "ログアウト" in html)
+def login(session: requests.Session) -> bool:
+    log("▶ 認証ログインを実行します...")
 
-
-def login_with_account(session: requests.Session, account_label: str, user_id: str, password: str) -> bool:
-    log(f"▶ [{account_label}] 認証ログインを実行します...")
-
-    if not user_id or not password:
-        log(f"=> 【{account_label} ログイン失敗】IDまたはパスワードが空です。")
+    if not USER_ID or not PASSWORD:
+        log("=> 【ログイン失敗】IDまたはパスワードが空です。")
         send_slack(
             f"🚨 *【港区 認証ログイン失敗】*\n"
-            f"• *アカウント*: {account_label}\n"
             f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"• *理由*: IDまたはパスワードが空です。"
         )
         return False
 
     try:
-        session.get(INDEX_URL, timeout=10)
         r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
 
-        form = soup.find("form")
-        form_action_url = resolve_form_action_url(form, LOGIN_URL)
+        jkey_tag = soup.find("input", {"name": "loginJKey"})
+        login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
 
-        login_jkey = ""
-        recaptcha_token = ""
-        extra_fields = []
-
-        # メッセージ文言用フィールド（e410xxx / e412xxx / e520xxx）を除いた入力値を収集
-        for tag in soup.find_all("input"):
-            name = tag.get("name")
-            if not name:
-                continue
-            val = tag.get("value", "")
-            itype = tag.get("type", "text").lower()
-            if name == "loginJKey":
-                login_jkey = val
-            elif name == "recaptchaToken":
-                recaptcha_token = val
-            elif re.match(r"^e\d{6}$", name):
-                continue
-            elif itype not in ["button", "submit", "reset", "image"] and name not in ("userId", "password", "fcflg", "displayNo", "loginCharPass"):
-                extra_fields.append((name, val))
-
-        payload = list(extra_fields)
-        payload.extend([
-            ("userId", user_id),
-            ("password", password),
-            ("recaptchaToken", recaptcha_token),
+        payload = [
+            ("userId", USER_ID),
+            ("password", PASSWORD),
             ("fcflg", ""),
             ("displayNo", "pawab2100"),
             ("loginJKey", login_jkey),
-        ])
-        for ch in password:
+        ]
+        for ch in PASSWORD:
             payload.append(("loginCharPass", ch))
 
-        # まずフォームの action URL（index.jsp 等）へ送信し、未認証なら LOGIN_URL へ送信
-        candidate_urls = [form_action_url]
-        if LOGIN_URL not in candidate_urls:
-            candidate_urls.append(LOGIN_URL)
+        r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
+        r_auth.encoding = "cp932"
 
-        last_html = ""
-        for target_url in candidate_urls:
-            r_auth = session.post(target_url, data=payload, timeout=10)
-            r_auth.encoding = "cp932"
-            last_html = r_auth.text
-            if is_authenticated_html(last_html):
-                log(f"=> ★ [{account_label}] ログイン成功！")
-                return True
+        if "ログアウト" in r_auth.text:
+            log("=> ★ ログイン成功！")
+            return True
 
-            r_top = session.get(INDEX_URL, timeout=10)
-            r_top.encoding = "cp932"
-            if is_authenticated_html(r_top.text):
-                log(f"=> ★ [{account_label}] ログイン成功（トップ遷移確認）！")
-                return True
-
-        info = summarize_html(last_html)
-        log(f"=> 【{account_label} ログイン失敗】認証できませんでした ({info})。")
+        info = summarize_html(r_auth.text)
+        log(f"=> 【ログイン失敗】認証できませんでした ({info})。")
         send_slack(
             f"🚨 *【港区 認証ログイン失敗】*\n"
-            f"• *アカウント*: {account_label}\n"
             f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"• *画面情報*: `{info}`"
         )
         return False
 
     except Exception as e:
-        log(f"=> 【{account_label} ログイン通信エラー】: {e}")
+        log(f"=> 【ログイン通信エラー】: {e}")
         send_slack(
             f"🚨 *【港区 認証通信エラー】*\n"
-            f"• *アカウント*: {account_label}\n"
             f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"• *詳細*: `{e}`"
         )
@@ -628,7 +564,7 @@ def build_final_payload(soup_confirm: BeautifulSoup, target_time_val: str, targe
     return final_payload
 
 
-def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str, account_label: str) -> bool:
+def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str) -> bool:
     mansion = candidate_raw.get("bcdNm", "")
     facility = candidate_raw.get("icdNm", "")
     use_date = str(candidate_raw.get("useYmd", ""))
@@ -636,7 +572,7 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
     time_str = f"{candidate_raw.get('sJTime2', '')}〜{candidate_raw.get('eJTime2', '')}"
     slot_info = f"{date_str} {time_str} | {mansion} ({facility})"
 
-    log(f"★ [{account_label}] 予約手続きを開始: {slot_info}")
+    log(f"★ 予約手続きを開始: {slot_info}")
 
     if not AUTO_BOOK:
         log("【安全確認モード】AUTO_BOOK=False のため予約確定POSTはスキップします。")
@@ -648,7 +584,6 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         log(f"【エラー】『{mansion}』の予約確認画面へ進めませんでした ({info})。")
         send_slack(
             f"⚠️ *【港区 予約画面遷移エラー】*\n"
-            f"• *アカウント*: {account_label}\n"
             f"• *対象*: {slot_info}\n"
             f"• *画面情報*: `{info}`"
         )
@@ -694,11 +629,10 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         rsv_no_match = re.search(r'(?:予約番号|受付番号)[：:\s]*([A-Za-z0-9\-]+)', final_html)
         rsv_no = rsv_no_match.group(1) if rsv_no_match else "画面参照"
 
-        log(f"★★★ 【予約完了・{account_label}】 {mansion} / 枠: {target_text} / 予約番号: {rsv_no} ★★★")
+        log(f"★★★ 【予約完了】 {mansion} / 枠: {target_text} / 予約番号: {rsv_no} ★★★")
 
         slack_msg = (
             f"🎉 *【港区 予約完了】*\n"
-            f"• *アカウント*: {account_label}\n"
             f"• *施設*: {mansion} ({facility})\n"
             f"• *日時*: {date_str} {target_text}\n"
             f"• *人数*: {APPLY_NUM}人 (バドミントン)\n"
@@ -712,20 +646,10 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした ({info})。")
         send_slack(
             f"⚠️ *【港区 予約確定未確認】*\n"
-            f"• *アカウント*: {account_label}\n"
             f"• *対象*: {date_str} {target_text} | {mansion} ({facility})\n"
             f"• *画面情報*: `{info}`"
         )
         return False
-
-
-def build_account_pool() -> list[tuple[str, str, str]]:
-    pool = []
-    if USER_ID_1 and PASSWORD_1:
-        pool.append(("アカウント1", USER_ID_1, PASSWORD_1))
-    if USER_ID_2 and PASSWORD_2:
-        pool.append(("アカウント2", USER_ID_2, PASSWORD_2))
-    return pool
 
 
 def main():
@@ -788,16 +712,7 @@ def main():
             send_slack(slack_msg)
             return
 
-        accounts = build_account_pool()
-        if not accounts:
-            log("【エラー】ログイン用認証情報（RSV_USER_ID / RSV_PASSWORD）が未設定です。")
-            send_slack("🚨 *【港区 認証設定エラー】*\nログイン用認証情報（ID / パスワード）が未設定のため予約を実行できません。")
-            return
-
-        acc_label, acc_uid, acc_pwd = random.choice(accounts)
-        log(f"▶ 今回の実行アカウント: {acc_label}（候補 {len(initial_slots)} 件を最後まで処理）")
-
-        if not login_with_account(session, acc_label, acc_uid, acc_pwd):
+        if not login(session):
             return
         logged_in = True
 
@@ -825,7 +740,7 @@ def main():
             slot_key = (str(target_slot.get("useYmd")), str(target_slot.get("bcd")), str(target_slot.get("icd")), str(target_slot.get("sTime")))
             area_bcd = target_slot["_area_bcd"]
 
-            success = execute_single_booking(session, target_slot, area_bcd, acc_label)
+            success = execute_single_booking(session, target_slot, area_bcd)
             if success:
                 booked_count += 1
                 time.sleep(0.5)
