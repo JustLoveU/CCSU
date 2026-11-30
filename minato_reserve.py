@@ -7,9 +7,8 @@ import re
 import json
 import time
 import calendar
-import traceback
 import urllib.parse
-from datetime import datetime, timedelta, timezone, date
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -17,40 +16,14 @@ from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
-try:
-    import jpholiday
-except ImportError:
-    jpholiday = None
-
 load_dotenv()
 
-
 # ==================== 環境変数・設定読込 ====================
-def clean_env(key: str, default: str = "") -> str:
-    return os.getenv(key, default).strip().strip('"').strip("'").strip()
-
-
-def extract_clean_url(raw_val: str) -> str:
-    val = raw_val.strip().strip('"').strip("'").strip()
-    m = re.search(r'https?://[^\s\]\)\>"\']+', val)
-    if m:
-        return m.group(0).rstrip("/")
-    return val.rstrip("/")
-
-
-def normalize_base_url(key: str) -> str:
-    url = extract_clean_url(clean_env(key))
-    if url and not url.startswith(("http://", "https://")):
-        url = "https://" + url
-    return url
-
-
 def parse_csv_env(key: str) -> list[str]:
-    val = clean_env(key)
-    return [x.strip().strip('"').strip("'").strip() for x in val.split(",") if x.strip().strip('"').strip("'").strip()]
+    val = os.getenv(key, "")
+    return [x.strip() for x in val.split(",") if x.strip()]
 
-
-BASE_URL = normalize_base_url("MINATO_BASE_URL")
+BASE_URL = os.getenv("MINATO_BASE_URL", "").rstrip("/")
 parsed_base = urllib.parse.urlparse(BASE_URL)
 ORIGIN_URL = f"{parsed_base.scheme}://{parsed_base.netloc}" if BASE_URL else ""
 
@@ -67,11 +40,11 @@ RESERVE_APPLY_URL = f"{BASE_URL}/rsvWOpeReservedApplyAction.do"
 RESERVE_AGREEMENT_URL = f"{BASE_URL}/rsvWInstUseruleRsvApplyAction.do"
 RESERVE_CONFIRM_URL = f"{BASE_URL}/rsvWInstRsvApplyAction.do"
 
-USER_ID = clean_env("RSV_USER_ID") or clean_env("MINATO_USER_ID")
-PASSWORD = clean_env("RSV_PASSWORD") or clean_env("MINATO_PASSWORD")
+USER_ID = os.getenv("RSV_USER_ID", "")
+PASSWORD = os.getenv("RSV_PASSWORD", "")
 
 # Slack Incoming Webhook 設定
-SLACK_WEBHOOK_URL = extract_clean_url(clean_env("SLACK_WEBHOOK_URL"))
+SLACK_WEBHOOK_URL = os.getenv("TLSLACK_WEBHOOK_URL", "")
 
 # 学校リスト（Secrets / 環境変数から読込）
 ALL_SCHOOLS = set(parse_csv_env("MINATO_ALL_SCHOOLS"))
@@ -80,6 +53,7 @@ PRIORITY_ORDER = parse_csv_env("MINATO_PRIORITY_SCHOOLS")
 
 START_OFFSET_DAYS = 3                   # 検索開始日: 3日先から
 TARGET_DAYS = "31"                      # 1回あたりの検索期間上限
+TARGET_WEEKDAYS = "3,5,6,7,9"           # 水,金,土,日,祝
 TARGET_PURPOSE = "2010_2010040"         # バドミントン
 APPLY_NUM = "10"
 
@@ -102,37 +76,6 @@ JST = timezone(timedelta(hours=9))
 def is_maintenance_time() -> bool:
     """JST 00:00 〜 04:59 のシステムメンテナンス時間帯か判定"""
     return 0 <= datetime.now(JST).hour < 5
-
-
-def is_japanese_holiday(d: date) -> bool:
-    if jpholiday is not None:
-        return bool(jpholiday.is_holiday(d))
-    return False
-
-
-def get_weekday_priority(ymd_str: str) -> int:
-    """
-    曜日優先順位:
-      土(0) -> 日(1) -> 祝(2) -> 水(3) -> 金(4) -> 木(5) -> 火(6) -> 月(7)
-    """
-    if len(ymd_str) != 8 or not ymd_str.isdigit():
-        return 99
-    d = date(int(ymd_str[:4]), int(ymd_str[4:6]), int(ymd_str[6:8]))
-    wd = d.weekday()
-    if wd == 5:
-        return 0
-    if wd == 6:
-        return 1
-    if is_japanese_holiday(d):
-        return 2
-    weekday_rank = {
-        2: 3,  # 水
-        4: 4,  # 金
-        3: 5,  # 木
-        1: 6,  # 火
-        0: 7,  # 月
-    }
-    return weekday_rank.get(wd, 99)
 
 
 def get_search_windows() -> tuple[list[tuple[str, str]], str, str]:
@@ -173,27 +116,19 @@ def log(msg: str):
 
 
 def send_slack(text: str):
+    """Slack Incoming Webhook 経由で通知を送信"""
     if not SLACK_WEBHOOK_URL:
         log("【警告】SLACK_WEBHOOK_URL が未設定のため通知をスキップします。")
         return
 
     try:
-        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=10)
+        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=10)
         if res.status_code == 200:
             log("=> ★ Slack通知を送信しました！")
         else:
             log(f"【エラー】Slack送信失敗 (HTTP {res.status_code}): {res.text}")
     except Exception as e:
         log(f"【エラー】Slack通信例外: {e}")
-
-
-def summarize_html(html: str) -> str:
-    if not html:
-        return "(空レスポンス)"
-    soup = BeautifulSoup(html, "html.parser")
-    title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
-    return f"title='{title}' / text='{body_text[:150]}'"
 
 
 def is_target_school(name: str) -> bool:
@@ -223,9 +158,8 @@ def get_school_priority(slot: dict) -> tuple:
                 break
 
     use_date = str(slot.get("useYmd", "99999999"))
-    wd_prio = get_weekday_priority(use_date)
     start_time = str(slot.get("sTime", "9999"))
-    return (priority_score, wd_prio, use_date, start_time)
+    return (priority_score, use_date, start_time)
 
 
 def sort_time_options_by_duration(options: list[tuple[str, str]]) -> list[tuple[str, str, int]]:
@@ -304,15 +238,17 @@ def search_district_slots(session: requests.Session, area_bcd: str, daystart: st
         ("date", "5"),
         ("daystart", daystart),
         ("days", days),
-        ("dayofweekClearFlg", "1"),
+        ("dayofweekClearFlg", "0"),
         ("timezoneClearFlg", "0"),
         ("selectAreaBcd", area_bcd),
         ("selectIcd", ""),
         ("selectPpsClPpscd", TARGET_PURPOSE),
         ("displayNo", "pawab2000"),
         ("displayNoFrm", "pawab2000"),
-        ("timezone", "9"),
     ]
+    for w in TARGET_WEEKDAYS.split(","):
+        search_payload.append(("dayofweek", w))
+    search_payload.append(("timezone", "9"))
 
     session.post(SEARCH_URL, data=search_payload, timeout=10)
 
@@ -362,9 +298,9 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
 
         if print_log:
             if area_target_slots:
-                log(f"[{area_name}地区] ★ 対象枠を {len(area_target_slots)} 件検出！ ({elapsed:.1f}ms)")
+                log(f"[{area_name}地区] ★ 対象学校の空き枠を {len(area_target_slots)} 件検出！ ({elapsed:.1f}ms)")
             else:
-                log(f"[{area_name}地区] 対象枠なし (全{total_scanned}件走査 / {elapsed:.1f}ms)")
+                log(f"[{area_name}地区] 対象学校の空きなし (全{total_scanned}件走査 / {elapsed:.1f}ms)")
 
         detected_slots.extend(area_target_slots)
 
@@ -375,56 +311,31 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
 def login(session: requests.Session) -> bool:
     log("▶ 認証ログインを実行します...")
 
-    if not USER_ID or not PASSWORD:
-        log("=> 【ログイン失敗】IDまたはパスワードが空です。")
-        send_slack(
-            f"🚨 *【港区 認証ログイン失敗】*\n"
-            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *理由*: IDまたはパスワードが空です。"
-        )
-        return False
+    r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
+    r.encoding = "cp932"
+    soup = BeautifulSoup(r.text, "html.parser")
 
-    try:
-        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
-        r.encoding = "cp932"
-        soup = BeautifulSoup(r.text, "html.parser")
+    jkey_tag = soup.find("input", {"name": "loginJKey"})
+    login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
 
-        jkey_tag = soup.find("input", {"name": "loginJKey"})
-        login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
+    payload = [
+        ("userId", USER_ID),
+        ("password", PASSWORD),
+        ("fcflg", ""),
+        ("displayNo", "pawab2100"),
+        ("loginJKey", login_jkey),
+    ]
+    for ch in PASSWORD:
+        payload.append(("loginCharPass", ch))
 
-        payload = [
-            ("userId", USER_ID),
-            ("password", PASSWORD),
-            ("fcflg", ""),
-            ("displayNo", "pawab2100"),
-            ("loginJKey", login_jkey),
-        ]
-        for ch in PASSWORD:
-            payload.append(("loginCharPass", ch))
+    r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
+    r_auth.encoding = "cp932"
 
-        r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
-        r_auth.encoding = "cp932"
-
-        if "ログアウト" in r_auth.text:
-            log("=> ★ ログイン成功！")
-            return True
-
-        info = summarize_html(r_auth.text)
-        log(f"=> 【ログイン失敗】認証できませんでした ({info})。")
-        send_slack(
-            f"🚨 *【港区 認証ログイン失敗】*\n"
-            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *画面情報*: `{info}`"
-        )
-        return False
-
-    except Exception as e:
-        log(f"=> 【ログイン通信エラー】: {e}")
-        send_slack(
-            f"🚨 *【港区 認証通信エラー】*\n"
-            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *詳細*: `{e}`"
-        )
+    if "ログアウト" in r_auth.text:
+        log("=> ★ ログイン成功！")
+        return True
+    else:
+        log("=> 【ログイン失敗】認証できませんでした。")
         return False
 
 
@@ -443,15 +354,17 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         ("date", "5"),
         ("daystart", slot_daystart),
         ("days", TARGET_DAYS),
-        ("dayofweekClearFlg", "1"),
+        ("dayofweekClearFlg", "0"),
         ("timezoneClearFlg", "0"),
         ("selectAreaBcd", area_bcd),
         ("selectIcd", ""),
         ("selectPpsClPpscd", TARGET_PURPOSE),
         ("displayNo", "pawab2000"),
         ("displayNoFrm", "pawab2000"),
-        ("timezone", "9"),
     ]
+    for w in TARGET_WEEKDAYS.split(","):
+        search_payload.append(("dayofweek", w))
+    search_payload.append(("timezone", "9"))
 
     session.post(SEARCH_URL, data=search_payload, timeout=10)
     r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
@@ -464,7 +377,7 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         "date": "5",
         "daystart": slot_daystart,
         "days": TARGET_DAYS,
-        "dayofweekClearFlg": "1",
+        "dayofweekClearFlg": "0",
         "timezoneClearFlg": "0",
         "selectAreaBcd": area_bcd,
         "selectIcd": "",
@@ -580,13 +493,7 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
 
     confirm_html = get_confirm_page(session, candidate_raw, area_bcd)
     if "確認" not in confirm_html and "予約" not in confirm_html:
-        info = summarize_html(confirm_html)
-        log(f"【エラー】『{mansion}』の予約確認画面へ進めませんでした ({info})。")
-        send_slack(
-            f"⚠️ *【港区 予約画面遷移エラー】*\n"
-            f"• *対象*: {slot_info}\n"
-            f"• *画面情報*: `{info}`"
-        )
+        log(f"【エラー】『{mansion}』の予約確認画面へ進めませんでした。")
         return False
 
     soup_confirm = BeautifulSoup(confirm_html, "html.parser")
@@ -642,20 +549,13 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         send_slack(slack_msg)
         return True
     else:
-        info = summarize_html(final_html)
-        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした ({info})。")
-        send_slack(
-            f"⚠️ *【港区 予約確定未確認】*\n"
-            f"• *対象*: {date_str} {target_text} | {mansion} ({facility})\n"
-            f"• *画面情報*: `{info}`"
-        )
+        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした。")
         return False
 
 
 def main():
     if not BASE_URL or not ALL_SCHOOLS:
         log("【エラー】必須環境変数（MINATO_BASE_URL / MINATO_ALL_SCHOOLS）が未設定です。")
-        send_slack("🚨 *【港区 設定エラー】*\n必須環境変数（`MINATO_BASE_URL` または `MINATO_ALL_SCHOOLS`）が未設定です。")
         sys.exit(1)
 
     windows, start_ymd, max_ymd = get_search_windows()
@@ -685,7 +585,7 @@ def main():
         initial_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=True)
 
         if not initial_slots:
-            log("=> 全地区で対象枠はありませんでした。ログインせずに終了します。")
+            log("=> 全地区で対象学校の空き枠はありませんでした。ログインせずに終了します。")
             return
 
         candidate_lines = []
@@ -719,12 +619,10 @@ def main():
         MAX_BOOKINGS = 5
         booked_count = 0
         failed_slot_keys = set()
-        current_slots = initial_slots
 
         for loop_idx in range(1, MAX_BOOKINGS + 1):
-            if booked_count > 0:
-                log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
-                current_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=False)
+            log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
+            current_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=False)
 
             valid_slots = []
             for s in current_slots:
@@ -743,23 +641,12 @@ def main():
             success = execute_single_booking(session, target_slot, area_bcd)
             if success:
                 booked_count += 1
-                time.sleep(0.5)
+                time.sleep(0.6)
             else:
                 failed_slot_keys.add(slot_key)
-                time.sleep(0.4)
+                time.sleep(0.5)
 
         log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
-
-    except Exception as e:
-        tb_short = "".join(traceback.format_exc().splitlines()[-4:])
-        log(f"【致命的エラー】予期せぬ例外が発生しました: {e}")
-        send_slack(
-            f"🚨 *【港区 予期せぬエラー発生】*\n"
-            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *例外*: `{type(e).__name__}: {e}`\n"
-            f"• *トレース*: ```{tb_short}```"
-        )
-        raise
 
     finally:
         if logged_in:
