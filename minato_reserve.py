@@ -88,7 +88,6 @@ PRIORITY_ORDER = parse_csv_env("MINATO_PRIORITY_SCHOOLS")
 
 START_OFFSET_DAYS = 3                   # 検索開始日: 3日先から
 TARGET_DAYS = "31"                      # 1回あたりの検索期間上限
-TARGET_WEEKDAYS = "3,5,6,7,9"
 TARGET_PURPOSE = "2010_2010040"         # バドミントン
 APPLY_NUM = "10"
 
@@ -381,10 +380,25 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
     return detected_slots
 
 
+def is_authenticated_html(html: str) -> bool:
+    return bool(html and "ログアウト" in html)
+
+
 def login_with_account(session: requests.Session, account_label: str, user_id: str, password: str) -> bool:
     log(f"▶ [{account_label}] 認証ログインを実行します...")
 
+    if not user_id or not password:
+        log(f"=> 【{account_label} ログイン失敗】IDまたはパスワードが空です。")
+        send_slack(
+            f"🚨 *【港区 認証ログイン失敗】*\n"
+            f"• *アカウント*: {account_label}\n"
+            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"• *理由*: IDまたはパスワードが空です。"
+        )
+        return False
+
     try:
+        session.get(INDEX_URL, timeout=10)
         r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
@@ -405,8 +419,14 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
         r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
         r_auth.encoding = "cp932"
 
-        if "ログアウト" in r_auth.text:
+        if is_authenticated_html(r_auth.text):
             log(f"=> ★ [{account_label}] ログイン成功！")
+            return True
+
+        r_top = session.get(INDEX_URL, timeout=10)
+        r_top.encoding = "cp932"
+        if is_authenticated_html(r_top.text):
+            log(f"=> ★ [{account_label}] ログイン成功（トップ遷移確認）！")
             return True
 
         info = summarize_html(r_auth.text)
