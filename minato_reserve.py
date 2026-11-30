@@ -121,6 +121,35 @@ def is_japanese_holiday(d: date) -> bool:
     return False
 
 
+def is_allowed_by_time_and_day(slot: dict) -> bool:
+    """
+    平日の予約前提条件: 18:00 以降の枠のみ
+    ※土日祝は時間帯制限なし
+    """
+    use_ymd = str(slot.get("useYmd", "")).strip()
+    if len(use_ymd) != 8 or not use_ymd.isdigit():
+        return False
+    d = date(int(use_ymd[:4]), int(use_ymd[4:6]), int(use_ymd[6:8]))
+    wd = d.weekday()  # 月=0 .. 金=4, 土=5, 日=6
+    if wd in (5, 6) or is_japanese_holiday(d):
+        return True
+
+    # 平日: 開始時刻が 18:00 以降か判定
+    s_time = str(slot.get("sTime", "")).strip()
+    digits = "".join(ch for ch in s_time if ch.isdigit())
+    if len(digits) >= 3:
+        hhmm = int(digits[:4].ljust(4, "0"))
+        return True
+
+    s_jtime = str(slot.get("sJTime2", "")).strip()
+    if ":" in s_jtime:
+        hour_part = s_jtime.split(":", 1)[0].strip()
+        if hour_part.isdigit() and int(hour_part) >= 18:
+            return True
+
+    return False
+
+
 def get_weekday_priority(ymd_str: str) -> int:
     """
     曜日優先順位:
@@ -211,12 +240,17 @@ def summarize_html(html: str) -> str:
 
 
 def is_home_screen(html: str) -> bool:
-    """ホーム画面へフォールバックしているかを判定"""
+    """ホーム画面またはログインフォーム画面へ戻されているかを厳密判定"""
     if not html:
         return True
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    return "ホーム画面" in title
+    if "ホーム画面" in title:
+        return True
+    input_names = {t.get("name") for t in soup.find_all("input") if t.get("name")}
+    if "recaptchaToken" in input_names or ("userId" in input_names and "password" in input_names):
+        return True
+    return False
 
 
 def resolve_form_action_url(form_tag) -> str:
@@ -224,7 +258,7 @@ def resolve_form_action_url(form_tag) -> str:
     if not form_tag:
         return RESERVE_CONFIRM_URL
     action = (form_tag.get("action") or "").strip()
-    if not action:
+    if not action or action == "index.jsp":
         return RESERVE_CONFIRM_URL
     if action.startswith("http://") or action.startswith("https://"):
         return action
@@ -384,6 +418,10 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
 
                 mansion = slot.get("bcdNm", "")
                 if not is_target_school(mansion):
+                    continue
+
+                # 平日18:00以降の条件チェック（土日祝は制限なし）
+                if not is_allowed_by_time_and_day(slot):
                     continue
 
                 slot_key = (use_ymd, str(slot.get("bcd", "")), str(slot.get("icd", "")), str(slot.get("sTime", "")))
@@ -658,8 +696,6 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
     form_tag = soup_confirm.find("form")
     post_url = resolve_form_action_url(form_tag)
     form_action_raw = form_tag.get("action", "") if form_tag else "(no-form)"
-    input_names = [t.get("name") for t in soup_confirm.find_all("input") if t.get("name")] if form_tag else []
-    select_names = [s.get("name") for s in soup_confirm.find_all("select") if s.get("name")] if form_tag else []
 
     raw_time_options = []
     for sel in soup_confirm.find_all("select"):
@@ -715,14 +751,12 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         return True
     else:
         info = summarize_html(final_html)
-        diag_info = f"action='{form_action_raw}' / inputs={input_names[:8]} / selects={select_names}"
-        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした ({info} | {diag_info})。")
+        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした (action='{form_action_raw}' / {info})。")
         send_slack(
             f"⚠️ *【港区 予約確定未確認】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *対象*: {date_str} {target_text} | {mansion} ({facility})\n"
-            f"• *画面情報*: `{info}`\n"
-            f"• *フォーム*: `{diag_info}`"
+            f"• *画面情報*: `{info}`"
         )
         return False
 
@@ -747,8 +781,8 @@ def main():
     start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
     max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
 
-    log("=== 港区学校施設 高速巡回ボット 起動（全曜日対応・2アカウント分散版） ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 曜日制限: なし / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+    log("=== 港区学校施設 高速巡回ボット 起動（平日18時以降・2アカウント分散版） ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 平日: 18:00以降 / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
 
     if not windows:
         return
