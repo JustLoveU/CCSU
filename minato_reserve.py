@@ -138,7 +138,8 @@ def is_allowed_by_time_and_day(slot: dict) -> bool:
     digits = "".join(ch for ch in s_time if ch.isdigit())
     if len(digits) >= 3:
         hhmm = int(digits[:4].ljust(4, "0"))
-        return True
+        if hhmm >= 1800:
+            return True
 
     s_jtime = str(slot.get("sJTime2", "")).strip()
     if ":" in s_jtime:
@@ -766,4 +767,156 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
             f"• *日時*: {date_str} {target_text}\n"
             f"• *人数*: {APPLY_NUM}人 (バドミントン)\n"
             f"• *予約番号*: `{rsv_no}`\n"
-            f"• *確定時刻*: {datetime.now(JST).strftime('%H:%
+            f"• *確定時刻*: {datetime.now(JST).strftime('%H:%M:%S')}"
+        )
+        send_slack(slack_msg)
+        return True
+    else:
+        info = summarize_html(final_html)
+        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした (action='{form_action_raw}' / {info})。")
+        send_slack(
+            f"⚠️ *【港区 予約確定未確認】*\n"
+            f"• *アカウント*: {account_label}\n"
+            f"• *対象*: {date_str} {target_text} | {mansion} ({facility})\n"
+            f"• *画面情報*: `{info}`"
+        )
+        return False
+
+
+def build_account_pool() -> list[tuple[str, str, str]]:
+    """利用可能なアカウント一覧を構築"""
+    pool = []
+    if USER_ID_1 and PASSWORD_1:
+        pool.append(("アカウント1", USER_ID_1, PASSWORD_1))
+    if USER_ID_2 and PASSWORD_2:
+        pool.append(("アカウント2", USER_ID_2, PASSWORD_2))
+    return pool
+
+
+def main():
+    if not BASE_URL or not ALL_SCHOOLS:
+        log("【エラー】必須環境変数（MINATO_BASE_URL / MINATO_ALL_SCHOOLS）が未設定です。")
+        send_slack("🚨 *【港区 設定エラー】*\n必須環境変数（`MINATO_BASE_URL` または `MINATO_ALL_SCHOOLS`）が未設定です。")
+        sys.exit(1)
+
+    windows, start_ymd, max_ymd = get_search_windows()
+    start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
+    max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
+
+    log("=== 港区学校施設 高速巡回ボット 起動（単一ランダムアカウント・最後まで完走版） ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 平日: 18:00以降 / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+
+    if not windows:
+        return
+
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=0)
+    session.mount("https://", adapter)
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": INDEX_URL,
+        "Origin": ORIGIN_URL,
+    })
+
+    logged_in = False
+
+    try:
+        session.get(INDEX_URL, timeout=8)
+
+        initial_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=True)
+
+        if not initial_slots:
+            log("=> 全地区で対象枠はありませんでした。ログインせずに終了します。")
+            return
+
+        candidate_lines = []
+        log("=" * 60)
+        log(f"【検知候補リスト（優先順位順: 全 {len(initial_slots)} 件）】")
+        for rank, s in enumerate(initial_slots, 1):
+            use_d = str(s.get('useYmd', ''))
+            d_str = f"{use_d[:4]}-{use_d[4:6]}-{use_d[6:8]}"
+            t_str = f"{s.get('sJTime2', '')}〜{s.get('eJTime2', '')}"
+            fac = s.get('bcdNm', '')
+            rm = s.get('icdNm', '')
+            info_line = f"[{rank}位] {d_str} {t_str} | {fac} ({rm})"
+            log(f"  {info_line}")
+            candidate_lines.append(f"• {info_line}")
+        log("=" * 60)
+
+        if is_maintenance_time():
+            log("【夜間メンテナンス時間帯 (JST 00:00〜05:00)】ログインせずSlack速報のみ送信して終了します。")
+            slack_msg = (
+                f"⚡ *【港区 空き枠検知（夜間メンテ中）】*\n"
+                f"05:01の定期便で自動予約を試みます。\n\n"
+                + "\n".join(candidate_lines)
+            )
+            send_slack(slack_msg)
+            return
+
+        accounts = build_account_pool()
+        if not accounts:
+            log("【エラー】ログイン用認証情報（RSV_USER_ID / RSV_PASSWORD）が未設定です。")
+            send_slack("🚨 *【港区 認証設定エラー】*\nログイン用認証情報（ID / パスワード）が未設定のため予約を実行できません。")
+            return
+
+        # 今回の実行で使うアカウントをランダムに1つだけ選び、最後までそのアカウントで処理する
+        acc_label, acc_uid, acc_pwd = random.choice(accounts)
+        log(f"▶ 今回の実行アカウント: {acc_label}（候補 {len(initial_slots)} 件を最後まで処理）")
+
+        if not login_with_account(session, acc_label, acc_uid, acc_pwd):
+            return
+        logged_in = True
+
+        MAX_BOOKINGS = 5
+        booked_count = 0
+        failed_slot_keys: set[tuple] = set()
+        current_slots = initial_slots
+
+        for loop_idx in range(1, MAX_BOOKINGS + 1):
+            if booked_count > 0:
+                log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
+                current_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=False)
+
+            valid_slots = []
+            for s in current_slots:
+                key = (str(s.get("useYmd")), str(s.get("bcd")), str(s.get("icd")), str(s.get("sTime")))
+                if key not in failed_slot_keys:
+                    valid_slots.append(s)
+
+            if not valid_slots:
+                log("=> 対象枠がすべて完了したためループを終了します。")
+                break
+
+            target_slot = valid_slots[0]
+            slot_key = (str(target_slot.get("useYmd")), str(target_slot.get("bcd")), str(target_slot.get("icd")), str(target_slot.get("sTime")))
+            area_bcd = target_slot["_area_bcd"]
+
+            success = execute_single_booking(session, target_slot, area_bcd, acc_label, loop_idx)
+            if success:
+                booked_count += 1
+                time.sleep(0.4)
+            else:
+                failed_slot_keys.add(slot_key)
+                time.sleep(0.3)
+
+        log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
+
+    except Exception as e:
+        tb_short = "".join(traceback.format_exc().splitlines()[-4:])
+        log(f"【致命的エラー】予期せぬ例外が発生しました: {e}")
+        send_slack(
+            f"🚨 *【港区 予期せぬエラー発生】*\n"
+            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"• *例外*: `{type(e).__name__}: {e}`\n"
+            f"• *トレース*: ```{tb_short}```"
+        )
+        raise
+
+    finally:
+        if logged_in:
+            logout(session)
+        log("=== 巡回処理 終了 ===")
+
+
+if __name__ == "__main__":
+    main()
