@@ -121,6 +121,34 @@ def is_japanese_holiday(d: date) -> bool:
     return False
 
 
+def is_allowed_by_time_and_day(slot: dict) -> bool:
+    """
+    平日の予約前提条件: 18:00 以降の枠のみ
+    ※土日祝は時間帯制限なし
+    """
+    use_ymd = str(slot.get("useYmd", "")).strip()
+    if len(use_ymd) != 8 or not use_ymd.isdigit():
+        return False
+    d = date(int(use_ymd[:4]), int(use_ymd[4:6]), int(use_ymd[6:8]))
+    wd = d.weekday()  # 月=0 .. 金=4, 土=5, 日=6
+    if wd in (5, 6) or is_japanese_holiday(d):
+        return True
+
+    s_time = str(slot.get("sTime", "")).strip()
+    digits = "".join(ch for ch in s_time if ch.isdigit())
+    if len(digits) >= 3:
+        hhmm = int(digits[:4].ljust(4, "0"))
+        return True
+
+    s_jtime = str(slot.get("sJTime2", "")).strip()
+    if ":" in s_jtime:
+        hour_part = s_jtime.split(":", 1)[0].strip()
+        if hour_part.isdigit() and int(hour_part) >= 18:
+            return True
+
+    return False
+
+
 def get_weekday_priority(ymd_str: str) -> int:
     """
     曜日優先順位:
@@ -224,9 +252,8 @@ def extract_auth_error_detail(html: str) -> str:
         if any(k in txt for k in ["エラー", "失敗", "一致", "ロック", "入力", "認証", "期限", "不正", "無効"]):
             if "対応ブラウザ" not in txt and txt not in msgs:
                 msgs.append(txt)
-    input_names = [t.get("name") for t in soup.find_all("input") if t.get("name")]
     msg_str = " / ".join(msgs[:3]) if msgs else "(明示エラー文なし)"
-    return f"title='{title}' | msgs='{msg_str}' | inputs={input_names}"
+    return f"title='{title}' | msgs='{msg_str}'"
 
 
 def is_home_screen(html: str) -> bool:
@@ -410,6 +437,10 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
                 if not is_target_school(mansion):
                     continue
 
+                # 平日18:00以降の条件チェック（土日祝は制限なし）
+                if not is_allowed_by_time_and_day(slot):
+                    continue
+
                 slot_key = (use_ymd, str(slot.get("bcd", "")), str(slot.get("icd", "")), str(slot.get("sTime", "")))
                 if slot_key in seen_slot_keys:
                     continue
@@ -456,7 +487,7 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
             f"🚨 *【港区 認証ログイン失敗】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *理由*: IDまたはパスワードが空です（環境変数名を確認してください）。"
+            f"• *理由*: IDまたはパスワードが空です。"
         )
         return False
 
@@ -472,23 +503,16 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
 
-        page_inputs = {
-            tag.get("name"): tag.get("value", "")
-            for tag in soup.find_all("input")
-            if tag.get("name") and tag.get("type", "").lower() not in ["button", "submit", "reset", "image"]
-        }
-        login_jkey = page_inputs.get("loginJKey", "")
-        page_disp_no = page_inputs.get("displayNo") or "pawab2100"
+        jkey_tag = soup.find("input", {"name": "loginJKey"})
+        login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
 
-        payload = list(page_inputs.items())
-        payload = [(k, v) for k, v in payload if k not in ("userId", "password", "loginCharPass", "displayNo", "loginJKey")]
-        payload.extend([
+        payload = [
             ("userId", user_id),
             ("password", password),
-            ("fcflg", page_inputs.get("fcflg", "")),
-            ("displayNo", page_disp_no),
+            ("fcflg", ""),
+            ("displayNo", "pawab2100"),
             ("loginJKey", login_jkey),
-        ])
+        ]
         for ch in password:
             payload.append(("loginCharPass", ch))
 
@@ -667,14 +691,8 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
     date_str = f"{use_date[:4]}-{use_date[4:6]}-{use_date[6:8]}"
     time_str = f"{candidate_raw.get('sJTime2', '')}〜{candidate_raw.get('eJTime2', '')}"
     slot_info = f"{date_str} {time_str} | {mansion} ({facility})"
-    raw_meta = (
-        f"useYmd={candidate_raw.get('useYmd')}, bcd={candidate_raw.get('bcd')}, "
-        f"icd={candidate_raw.get('icd')}, tZoneNo={candidate_raw.get('tZoneNo')}, "
-        f"sTime={candidate_raw.get('sTime')}, eTime={candidate_raw.get('eTime')}"
-    )
 
     log(f"★ [{account_label}] 予約手続きを開始: {slot_info}")
-    log(f"   [raw] {raw_meta}")
 
     if not AUTO_BOOK:
         log("【安全確認モード】AUTO_BOOK=False のため予約確定POSTはスキップします。")
@@ -748,187 +766,4 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
             f"• *日時*: {date_str} {target_text}\n"
             f"• *人数*: {APPLY_NUM}人 (バドミントン)\n"
             f"• *予約番号*: `{rsv_no}`\n"
-            f"• *確定時刻*: {datetime.now(JST).strftime('%H:%M:%S')}"
-        )
-        send_slack(slack_msg)
-        return True
-    else:
-        info = summarize_html(final_html)
-        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした (action='{form_action_raw}' / {info})。")
-        send_slack(
-            f"⚠️ *【港区 予約確定未確認】*\n"
-            f"• *アカウント*: {account_label}\n"
-            f"• *対象*: {date_str} {target_text} | {mansion} ({facility})\n"
-            f"• *画面情報*: `{info}`"
-        )
-        return False
-
-
-def build_account_pool() -> list[tuple[str, str, str]]:
-    """利用可能なアカウント一覧を構築"""
-    pool = []
-    if USER_ID_1 and PASSWORD_1:
-        pool.append(("アカウント1", USER_ID_1, PASSWORD_1))
-    if USER_ID_2 and PASSWORD_2:
-        pool.append(("アカウント2", USER_ID_2, PASSWORD_2))
-    return pool
-
-
-def main():
-    if not BASE_URL or not ALL_SCHOOLS:
-        log("【エラー】必須環境変数（MINATO_BASE_URL / MINATO_ALL_SCHOOLS）が未設定です。")
-        send_slack("🚨 *【港区 設定エラー】*\n必須環境変数（`MINATO_BASE_URL` または `MINATO_ALL_SCHOOLS`）が未設定です。")
-        sys.exit(1)
-
-    windows, start_ymd, max_ymd = get_search_windows()
-    start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
-    max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
-
-    log("=== 港区学校施設 高速巡回ボット 起動（平日18時以降・2アカウント分散版） ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 曜日制限: なし / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
-
-    if not windows:
-        return
-
-    session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=0)
-    session.mount("https://", adapter)
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Referer": INDEX_URL,
-        "Origin": ORIGIN_URL,
-    })
-
-    logged_in = False
-
-    try:
-        session.get(INDEX_URL, timeout=8)
-
-        initial_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=True)
-
-        if not initial_slots:
-            log("=> 全地区で対象枠はありませんでした。ログインせずに終了します。")
-            return
-
-        candidate_lines = []
-        log("=" * 60)
-        log(f"【検知候補リスト（優先順位順: 全 {len(initial_slots)} 件）】")
-        for rank, s in enumerate(initial_slots, 1):
-            use_d = str(s.get('useYmd', ''))
-            d_str = f"{use_d[:4]}-{use_d[4:6]}-{use_d[6:8]}"
-            t_str = f"{s.get('sJTime2', '')}〜{s.get('eJTime2', '')}"
-            fac = s.get('bcdNm', '')
-            rm = s.get('icdNm', '')
-            info_line = f"[{rank}位] {d_str} {t_str} | {fac} ({rm})"
-            log(f"  {info_line}")
-            candidate_lines.append(f"• {info_line}")
-        log("=" * 60)
-
-        if is_maintenance_time():
-            log("【夜間メンテナンス時間帯 (JST 00:00〜05:00)】ログインせずSlack速報のみ送信して終了します。")
-            slack_msg = (
-                f"⚡ *【港区 空き枠検知（夜間メンテ中）】*\n"
-                f"05:01の定期便で自動予約を試みます。\n\n"
-                + "\n".join(candidate_lines)
-            )
-            send_slack(slack_msg)
-            return
-
-        accounts = build_account_pool()
-        if not accounts:
-            log("【エラー】ログイン用認証情報（RSV_USER_ID / RSV_PASSWORD）が未設定です。")
-            send_slack("🚨 *【港区 認証設定エラー】*\nログイン用認証情報（ID / パスワード）が未設定のため予約を実行できません。")
-            return
-
-        total_candidates = len(initial_slots)
-        first_half_count = (total_candidates + 1) // 2
-        if len(accounts) >= 2:
-            first_idx = random.choice([0, 1])
-            second_idx = 1 - first_idx
-            log(f"▶ 2アカウント分散割当: 前半 {first_half_count}/{total_candidates} 件 → {accounts[first_idx][0]} / 後半 → {accounts[second_idx][0]}")
-        else:
-            first_idx = 0
-            second_idx = 0
-            log(f"▶ 単一アカウント運用: 全 {total_candidates} 件 → {accounts[0][0]}")
-
-        MAX_BOOKINGS = 5
-        booked_count = 0
-        attempted_count = 0
-        active_acc_idx: int | None = None
-        failed_acc_indices: set[int] = set()
-        failed_slot_keys: set[tuple] = set()
-        current_slots = initial_slots
-
-        for loop_idx in range(1, MAX_BOOKINGS + 1):
-            if booked_count > 0:
-                log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
-                current_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=False)
-
-            valid_slots = []
-            for s in current_slots:
-                key = (str(s.get("useYmd")), str(s.get("bcd")), str(s.get("icd")), str(s.get("sTime")))
-                if key not in failed_slot_keys:
-                    valid_slots.append(s)
-
-            if not valid_slots:
-                log("=> 対象枠がすべて完了したためループを終了します。")
-                break
-
-            progress_idx = max(booked_count, attempted_count)
-            desired_acc_idx = first_idx if progress_idx < first_half_count else second_idx
-            if desired_acc_idx in failed_acc_indices:
-                other_idx = 1 - desired_acc_idx
-                if len(accounts) >= 2 and other_idx not in failed_acc_indices:
-                    desired_acc_idx = other_idx
-                else:
-                    return
-
-            acc_label, acc_uid, acc_pwd = accounts[desired_acc_idx]
-
-            if active_acc_idx != desired_acc_idx:
-                if logged_in:
-                    logout(session)
-                    logged_in = False
-                if not login_with_account(session, acc_label, acc_uid, acc_pwd):
-                    failed_acc_indices.add(desired_acc_idx)
-                    if len(accounts) >= 2 and (1 - desired_acc_idx) not in failed_acc_indices:
-                        log("=> 別アカウントへ切り替えて再試行します...")
-                        continue
-                    return
-                active_acc_idx = desired_acc_idx
-                logged_in = True
-
-            target_slot = valid_slots[0]
-            slot_key = (str(target_slot.get("useYmd")), str(target_slot.get("bcd")), str(target_slot.get("icd")), str(target_slot.get("sTime")))
-            area_bcd = target_slot["_area_bcd"]
-
-            attempted_count += 1
-            success = execute_single_booking(session, target_slot, area_bcd, acc_label, loop_idx)
-            if success:
-                booked_count += 1
-                time.sleep(0.4)
-            else:
-                failed_slot_keys.add(slot_key)
-                time.sleep(0.3)
-
-        log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
-
-    except Exception as e:
-        tb_short = "".join(traceback.format_exc().splitlines()[-4:])
-        log(f"【致命的エラー】予期せぬ例外が発生しました: {e}")
-        send_slack(
-            f"🚨 *【港区 予期せぬエラー発生】*\n"
-            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *例外*: `{type(e).__name__}: {e}`\n"
-            f"• *トレース*: ```{tb_short}```"
-        )
-        raise
-
-    finally:
-        if logged_in:
-            logout(session)
-        log("=== 巡回処理 終了 ===")
-
-
-if __name__ == "__main__":
-    main()
+            f"• *確定時刻*: {datetime.now(JST).strftime('%H:%
