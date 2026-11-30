@@ -121,6 +121,36 @@ def is_japanese_holiday(d: date) -> bool:
     return False
 
 
+def is_allowed_by_time_and_day(slot: dict) -> bool:
+    """
+    平日の予約前提条件: 18:00 以降の枠のみ
+    ※土日祝は時間帯制限なし
+    """
+    use_ymd = str(slot.get("useYmd", "")).strip()
+    if len(use_ymd) != 8 or not use_ymd.isdigit():
+        return False
+    d = date(int(use_ymd[:4]), int(use_ymd[4:6]), int(use_ymd[6:8]))
+    wd = d.weekday()  # 月=0 .. 金=4, 土=5, 日=6
+    if wd in (5, 6) or is_japanese_holiday(d):
+        return True
+
+    # 平日: 開始時刻が 18:00 以降か判定
+    s_time = str(slot.get("sTime", "")).strip()
+    digits = "".join(ch for ch in s_time if ch.isdigit())
+    if len(digits) >= 3:
+        hhmm = int(digits[:4].ljust(4, "0"))
+        if hhmm >= 1800:
+            return True
+
+    s_jtime = str(slot.get("sJTime2", "")).strip()
+    if ":" in s_jtime:
+        hour_part = s_jtime.split(":", 1)[0].strip()
+        if hour_part.isdigit() and int(hour_part) >= 18:
+            return True
+
+    return False
+
+
 def get_weekday_priority(ymd_str: str) -> int:
     """
     曜日優先順位:
@@ -190,7 +220,7 @@ def send_slack(text: str):
         return
 
     try:
-        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=10)
+        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=8)
         if res.status_code == 200:
             log("=> ★ Slack通知を送信しました！")
         else:
@@ -272,7 +302,7 @@ def fetch_all_slots_paged(session: requests.Session, form_data: dict, limit_max:
         form_data["offset"] = offset
         encoded = urllib.parse.urlencode(form_data, doseq=True)
 
-        r_ajax = session.post(AJAX_URL, data=encoded, headers=headers, timeout=10)
+        r_ajax = session.post(AJAX_URL, data=encoded, headers=headers, timeout=8)
         r_ajax.encoding = "cp932"
 
         try:
@@ -318,9 +348,9 @@ def search_district_slots(session: requests.Session, area_bcd: str, daystart: st
         ("timezone", "9"),
     ]
 
-    session.post(SEARCH_URL, data=search_payload, timeout=10)
+    session.post(SEARCH_URL, data=search_payload, timeout=8)
 
-    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
+    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=8)
     r_daily.encoding = "cp932"
 
     form_data = extract_form_data(r_daily.text)
@@ -352,6 +382,10 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
                 if not is_target_school(mansion):
                     continue
 
+                # 平日18:00以降の条件チェック（土日祝は制限なし）
+                if not is_allowed_by_time_and_day(slot):
+                    continue
+
                 slot_key = (use_ymd, str(slot.get("bcd", "")), str(slot.get("icd", "")), str(slot.get("sTime", "")))
                 if slot_key in seen_slot_keys:
                     continue
@@ -366,9 +400,9 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
 
         if print_log:
             if area_target_slots:
-                log(f"[{area_name}地区] ★ 対象学校の空き枠を {len(area_target_slots)} 件検出！ ({elapsed:.1f}ms)")
+                log(f"[{area_name}地区] ★ 対象枠を {len(area_target_slots)} 件検出！ ({elapsed:.1f}ms)")
             else:
-                log(f"[{area_name}地区] 対象学校の空きなし (全{total_scanned}件走査 / {elapsed:.1f}ms)")
+                log(f"[{area_name}地区] 対象枠なし (全{total_scanned}件走査 / {elapsed:.1f}ms)")
 
         detected_slots.extend(area_target_slots)
 
@@ -380,15 +414,29 @@ def logout(session: requests.Session):
     try:
         session.post(LOGOUT_URL, data={"displayNo": "pawab2000"}, timeout=5)
         log("=> ログアウト完了（セッション破棄）")
-    except Exception as e:
-        log(f"ログアウト通信エラー: {e}")
+    except Exception:
+        pass
+
+
+def is_authenticated_html(html: str) -> bool:
+    if not html:
+        return False
+    if "ログアウト" in html:
+        return True
+    if "rsvWUserAttestationLoginAction" not in html and "loginJKey" not in html:
+        return True
+    return False
 
 
 def login_with_account(session: requests.Session, account_label: str, user_id: str, password: str) -> bool:
     log(f"▶ [{account_label}] 認証ログインを実行します...")
 
     try:
-        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
+        # 既存セッション状態による競合を防ぐため、ログイン前にセッションをリセット
+        session.cookies.clear()
+        session.get(INDEX_URL, timeout=8)
+
+        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=8)
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
 
@@ -405,22 +453,29 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
         for ch in password:
             payload.append(("loginCharPass", ch))
 
-        r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
+        r_auth = session.post(LOGIN_URL, data=payload, timeout=8)
         r_auth.encoding = "cp932"
 
-        if "ログアウト" in r_auth.text:
+        if is_authenticated_html(r_auth.text):
             log(f"=> ★ [{account_label}] ログイン成功！")
             return True
-        else:
-            err_msg = f"=> 【{account_label} ログイン失敗】認証できませんでした。"
-            log(err_msg)
-            send_slack(
-                f"🚨 *【港区 認証ログイン失敗】*\n"
-                f"• *アカウント*: {account_label}\n"
-                f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-                f"• *理由*: ID/パスワード不一致または認証拒否の可能性があります。"
-            )
-            return False
+
+        # お知らせ画面等を経由している場合を考慮しトップ画面で再確認
+        r_top = session.get(INDEX_URL, timeout=8)
+        r_top.encoding = "cp932"
+        if is_authenticated_html(r_top.text):
+            log(f"=> ★ [{account_label}] ログイン成功（トップ遷移確認）！")
+            return True
+
+        log(f"=> 【{account_label} ログイン失敗】認証できませんでした。")
+        send_slack(
+            f"🚨 *【港区 認証ログイン失敗】*\n"
+            f"• *アカウント*: {account_label}\n"
+            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"• *理由*: ID/パスワード不一致または認証拒否の可能性があります。"
+        )
+        return False
+
     except Exception as e:
         log(f"=> 【{account_label} ログイン通信エラー】: {e}")
         send_slack(
@@ -449,8 +504,8 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         ("timezone", "9"),
     ]
 
-    session.post(SEARCH_URL, data=search_payload, timeout=10)
-    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
+    session.post(SEARCH_URL, data=search_payload, timeout=8)
+    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=8)
     r_daily.encoding = "cp932"
 
     soup_daily = BeautifulSoup(r_daily.text, "html.parser")
@@ -489,7 +544,7 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         "User-Agent": "Mozilla/5.0"
     }
 
-    r_apply = session.post(RESERVE_APPLY_URL, data=apply_payload, headers=headers, timeout=12)
+    r_apply = session.post(RESERVE_APPLY_URL, data=apply_payload, headers=headers, timeout=10)
     r_apply.encoding = "cp932"
     current_html = r_apply.text
 
@@ -498,7 +553,7 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         agree_payload = {tag.get("name"): tag.get("value", "") for tag in soup_agree.find_all("input") if tag.get("name")}
         agree_payload["ruleFg"] = "1"
 
-        r_agree = session.post(RESERVE_AGREEMENT_URL, data=agree_payload, headers=headers, timeout=12)
+        r_agree = session.post(RESERVE_AGREEMENT_URL, data=agree_payload, headers=headers, timeout=10)
         r_agree.encoding = "cp932"
         current_html = r_agree.text
 
@@ -617,7 +672,7 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         "User-Agent": "Mozilla/5.0"
     }
 
-    r_final = session.post(RESERVE_CONFIRM_URL, data=final_payload, headers=headers, timeout=12)
+    r_final = session.post(RESERVE_CONFIRM_URL, data=final_payload, headers=headers, timeout=10)
     r_final.encoding = "cp932"
     final_html = r_final.text
 
@@ -655,7 +710,6 @@ def build_account_pool() -> list[tuple[str, str, str]]:
     if USER_ID_1 and PASSWORD_1:
         pool.append(("アカウント1", USER_ID_1, PASSWORD_1))
     if USER_ID_2 and PASSWORD_2:
-        log(f"U2:{USER_ID_2} P2:{PASSWORD_2}")
         pool.append(("アカウント2", USER_ID_2, PASSWORD_2))
     return pool
 
@@ -670,15 +724,14 @@ def main():
     start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
     max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
 
-    log("=== 港区学校施設 高速巡回ボット 起動（全曜日対応・2アカウント分散版） ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 曜日制限: なし / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
-    log(f"除外校：{EXCLUDE_SCHOOLS}")
+    log("=== 港区学校施設 高速巡回ボット 起動（平日18時以降・2アカウント分散版） ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 平日: 18:00以降 / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
 
     if not windows:
         return
 
     session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=1)
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=0)
     session.mount("https://", adapter)
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -686,7 +739,7 @@ def main():
         "Origin": ORIGIN_URL,
     })
 
-    current_account_idx: int | None = None
+    logged_in = False
 
     try:
         session.get(INDEX_URL, timeout=8)
@@ -694,7 +747,7 @@ def main():
         initial_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=True)
 
         if not initial_slots:
-            log("=> 全地区で対象学校の空き枠はありませんでした。ログインせずに終了します。")
+            log("=> 全地区で対象枠はありませんでした。ログインせずに終了します。")
             return
 
         candidate_lines = []
@@ -740,11 +793,16 @@ def main():
 
         MAX_BOOKINGS = 5
         booked_count = 0
-        failed_slot_keys = set()
+        active_acc_idx: int | None = None
+        failed_acc_indices: set[int] = set()
+        failed_slot_keys: set[tuple] = set()
+        current_slots = initial_slots
 
         for loop_idx in range(1, MAX_BOOKINGS + 1):
-            log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
-            current_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=False)
+            # 1件以上予約確定した後のみ最新状況を再巡回（初回は initial_slots を再利用して高速化）
+            if booked_count > 0:
+                log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
+                current_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=False)
 
             valid_slots = []
             for s in current_slots:
@@ -757,15 +815,27 @@ def main():
                 break
 
             desired_acc_idx = first_idx if booked_count < first_half_count else second_idx
+            if desired_acc_idx in failed_acc_indices:
+                other_idx = 1 - desired_acc_idx
+                if len(accounts) >= 2 and other_idx not in failed_acc_indices:
+                    desired_acc_idx = other_idx
+                else:
+                    return
+
             acc_label, acc_uid, acc_pwd = accounts[desired_acc_idx]
 
-            if current_account_idx != desired_acc_idx:
-                if current_account_idx is not None:
+            if active_acc_idx != desired_acc_idx:
+                if logged_in:
                     logout(session)
+                    logged_in = False
                 if not login_with_account(session, acc_label, acc_uid, acc_pwd):
-                    current_account_idx = None
+                    failed_acc_indices.add(desired_acc_idx)
+                    if len(accounts) >= 2 and (1 - desired_acc_idx) not in failed_acc_indices:
+                        log("=> 別アカウントへ切り替えて再試行します...")
+                        continue
                     return
-                current_account_idx = desired_acc_idx
+                active_acc_idx = desired_acc_idx
+                logged_in = True
 
             target_slot = valid_slots[0]
             slot_key = (str(target_slot.get("useYmd")), str(target_slot.get("bcd")), str(target_slot.get("icd")), str(target_slot.get("sTime")))
@@ -774,10 +844,10 @@ def main():
             success = execute_single_booking(session, target_slot, area_bcd, acc_label)
             if success:
                 booked_count += 1
-                time.sleep(0.6)
+                time.sleep(0.4)
             else:
                 failed_slot_keys.add(slot_key)
-                time.sleep(0.5)
+                time.sleep(0.3)
 
         log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
 
@@ -793,7 +863,7 @@ def main():
         raise
 
     finally:
-        if current_account_idx is not None:
+        if logged_in:
             logout(session)
         log("=== 巡回処理 終了 ===")
 
