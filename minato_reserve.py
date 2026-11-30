@@ -28,12 +28,10 @@ load_dotenv()
 
 # ==================== 環境変数・設定読込 ====================
 def clean_env(key: str, default: str = "") -> str:
-    """環境変数の前後空白および誤って含まれた引用符を除去"""
     return os.getenv(key, default).strip().strip('"').strip("'").strip()
 
 
 def extract_clean_url(raw_val: str) -> str:
-    """Markdownリンクや引用符が混入していても純粋な https://... のみを抽出"""
     val = raw_val.strip().strip('"').strip("'").strip()
     m = re.search(r'https?://[^\s\]\)\>"\']+', val)
     if m:
@@ -90,6 +88,7 @@ PRIORITY_ORDER = parse_csv_env("MINATO_PRIORITY_SCHOOLS")
 
 START_OFFSET_DAYS = 3                   # 検索開始日: 3日先から
 TARGET_DAYS = "31"                      # 1回あたりの検索期間上限
+TARGET_WEEKDAYS = "3,5,6,7,9"
 TARGET_PURPOSE = "2010_2010040"         # バドミントン
 APPLY_NUM = "10"
 
@@ -115,7 +114,6 @@ def is_maintenance_time() -> bool:
 
 
 def is_japanese_holiday(d: date) -> bool:
-    """祝日判定（jpholiday 利用可能時はそちらを使用）"""
     if jpholiday is not None:
         return bool(jpholiday.is_holiday(d))
     return False
@@ -184,13 +182,12 @@ def log(msg: str):
 
 
 def send_slack(text: str):
-    """Slack Incoming Webhook 経由で通知を送信"""
     if not SLACK_WEBHOOK_URL:
         log("【警告】SLACK_WEBHOOK_URL が未設定のため通知をスキップします。")
         return
 
     try:
-        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=8)
+        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=10)
         if res.status_code == 200:
             log("=> ★ Slack通知を送信しました！")
         else:
@@ -200,60 +197,12 @@ def send_slack(text: str):
 
 
 def summarize_html(html: str) -> str:
-    """HTMLからタイトルや主要メッセージの抜粋を取得"""
     if not html:
         return "(空レスポンス)"
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
-    snippet = body_text[:150]
-    return f"title='{title}' / text='{snippet}'"
-
-
-def extract_auth_error_detail(html: str, resp_url: str = "") -> str:
-    """認証失敗画面からエラーメッセージや画面情報を抽出"""
-    if not html:
-        return f"(空レスポンス / url={resp_url})"
-    soup = BeautifulSoup(html, "html.parser")
-    title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    msgs = []
-    for el in soup.find_all(["p", "div", "span", "li", "label"]):
-        txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
-        if not txt or len(txt) > 160:
-            continue
-        if any(k in txt for k in ["エラー", "失敗", "一致", "ロック", "入力", "認証", "期限", "不正", "無効"]):
-            if "対応ブラウザ" not in txt and txt not in msgs:
-                msgs.append(txt)
-    msg_str = " / ".join(msgs[:3]) if msgs else "(明示エラー文なし)"
-    return f"url='{resp_url}' | title='{title}' | msgs='{msg_str}'"
-
-
-def is_home_screen(html: str) -> bool:
-    """ホーム画面またはログイン画面へ戻されているかを厳密判定"""
-    if not html:
-        return True
-    soup = BeautifulSoup(html, "html.parser")
-    title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    if "ホーム画面" in title or "ログイン画面" in title:
-        return True
-    input_names = {t.get("name") for t in soup.find_all("input") if t.get("name")}
-    if "recaptchaToken" in input_names or ("userId" in input_names and "password" in input_names):
-        return True
-    return False
-
-
-def resolve_form_action_url(form_tag) -> str:
-    """フォームの action 属性から送信先URLを解決"""
-    if not form_tag:
-        return RESERVE_CONFIRM_URL
-    action = (form_tag.get("action") or "").strip()
-    if not action or action == "index.jsp":
-        return RESERVE_CONFIRM_URL
-    if action.startswith("http://") or action.startswith("https://"):
-        return action
-    if action.startswith("/"):
-        return f"{ORIGIN_URL}{action}"
-    return urllib.parse.urljoin(f"{BASE_URL}/", action)
+    return f"title='{title}' / text='{body_text[:150]}'"
 
 
 def is_target_school(name: str) -> bool:
@@ -270,7 +219,6 @@ def is_target_school(name: str) -> bool:
 
 
 def get_school_priority(slot: dict) -> tuple:
-    """優先度ソート: (学校優先度, 曜日優先度[土日祝水金木火月], 利用日昇順, 開始時刻昇順)"""
     mansion = slot.get("bcdNm", "").strip()
     priority_score = 999
     for idx, p_name in enumerate(PRIORITY_ORDER):
@@ -329,7 +277,7 @@ def fetch_all_slots_paged(session: requests.Session, form_data: dict, limit_max:
         form_data["offset"] = offset
         encoded = urllib.parse.urlencode(form_data, doseq=True)
 
-        r_ajax = session.post(AJAX_URL, data=encoded, headers=headers, timeout=8)
+        r_ajax = session.post(AJAX_URL, data=encoded, headers=headers, timeout=10)
         r_ajax.encoding = "cp932"
 
         try:
@@ -375,9 +323,9 @@ def search_district_slots(session: requests.Session, area_bcd: str, daystart: st
         ("timezone", "9"),
     ]
 
-    session.post(SEARCH_URL, data=search_payload, timeout=8)
+    session.post(SEARCH_URL, data=search_payload, timeout=10)
 
-    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=8)
+    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
     r_daily.encoding = "cp932"
 
     form_data = extract_form_data(r_daily.text)
@@ -433,47 +381,16 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
     return detected_slots
 
 
-def logout(session: requests.Session):
-    try:
-        session.post(LOGOUT_URL, data={"displayNo": "pawab2000"}, timeout=5)
-        log("=> ログアウト完了（セッション破棄）")
-    except Exception:
-        pass
-
-
-def is_authenticated_html(html: str) -> bool:
-    """ログアウト表示の有無でのみ認証成功を厳密判定"""
-    return bool(html and "ログアウト" in html)
-
-
 def login_with_account(session: requests.Session, account_label: str, user_id: str, password: str) -> bool:
-    log(f"▶ [{account_label}] 認証ログインを実行します... (id_len={len(user_id)}, pw_len={len(password)})")
-
-    if not user_id or not password:
-        log(f"=> 【{account_label} ログイン失敗】IDまたはパスワードが空です。")
-        send_slack(
-            f"🚨 *【港区 認証ログイン失敗】*\n"
-            f"• *アカウント*: {account_label}\n"
-            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *理由*: IDまたはパスワードが空です。"
-        )
-        return False
+    log(f"▶ [{account_label}] 認証ログインを実行します...")
 
     try:
-        login_headers = {
-            "Referer": LOGIN_PAGE_URL,
-            "Origin": ORIGIN_URL,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": "Mozilla/5.0"
-        }
-
-        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, headers=login_headers, timeout=8)
+        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
 
         jkey_tag = soup.find("input", {"name": "loginJKey"})
         login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
-        log(f"   [login_page] status={r.status_code}, jkey_len={len(login_jkey)}")
 
         payload = [
             ("userId", user_id),
@@ -485,26 +402,20 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
         for ch in password:
             payload.append(("loginCharPass", ch))
 
-        r_auth = session.post(LOGIN_URL, data=payload, headers=login_headers, timeout=8)
+        r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
         r_auth.encoding = "cp932"
 
-        if is_authenticated_html(r_auth.text):
+        if "ログアウト" in r_auth.text:
             log(f"=> ★ [{account_label}] ログイン成功！")
             return True
 
-        r_top = session.get(INDEX_URL, timeout=8)
-        r_top.encoding = "cp932"
-        if is_authenticated_html(r_top.text):
-            log(f"=> ★ [{account_label}] ログイン成功（トップ遷移確認）！")
-            return True
-
-        detail = extract_auth_error_detail(r_auth.text, str(r_auth.url))
-        log(f"=> 【{account_label} ログイン失敗】認証できませんでした ({detail})。")
+        info = summarize_html(r_auth.text)
+        log(f"=> 【{account_label} ログイン失敗】認証できませんでした ({info})。")
         send_slack(
             f"🚨 *【港区 認証ログイン失敗】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *詳細*: `{detail}`"
+            f"• *画面情報*: `{info}`"
         )
         return False
 
@@ -519,7 +430,15 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
         return False
 
 
-def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: str) -> tuple[str, str]:
+def logout(session: requests.Session):
+    try:
+        session.post(LOGOUT_URL, data={"displayNo": "pawab2000"}, timeout=5)
+        log("=> ログアウト完了（セッション破棄）")
+    except Exception as e:
+        log(f"ログアウト通信エラー: {e}")
+
+
+def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: str) -> str:
     slot_daystart = candidate_raw.get("_search_daystart") or (datetime.now(JST).date() + timedelta(days=START_OFFSET_DAYS)).strftime("%Y-%m-%d")
 
     search_payload = [
@@ -536,8 +455,8 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         ("timezone", "9"),
     ]
 
-    session.post(SEARCH_URL, data=search_payload, timeout=8)
-    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=8)
+    session.post(SEARCH_URL, data=search_payload, timeout=10)
+    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
     r_daily.encoding = "cp932"
 
     soup_daily = BeautifulSoup(r_daily.text, "html.parser")
@@ -576,26 +495,20 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         "User-Agent": "Mozilla/5.0"
     }
 
-    r_apply = session.post(RESERVE_APPLY_URL, data=apply_payload, headers=headers, timeout=10)
+    r_apply = session.post(RESERVE_APPLY_URL, data=apply_payload, headers=headers, timeout=12)
     r_apply.encoding = "cp932"
     current_html = r_apply.text
-
-    if is_home_screen(current_html):
-        return current_html, "apply_bounced_to_home"
 
     if "利用規約" in current_html:
         soup_agree = BeautifulSoup(current_html, "html.parser")
         agree_payload = {tag.get("name"): tag.get("value", "") for tag in soup_agree.find_all("input") if tag.get("name")}
         agree_payload["ruleFg"] = "1"
 
-        r_agree = session.post(RESERVE_AGREEMENT_URL, data=agree_payload, headers=headers, timeout=10)
+        r_agree = session.post(RESERVE_AGREEMENT_URL, data=agree_payload, headers=headers, timeout=12)
         r_agree.encoding = "cp932"
         current_html = r_agree.text
 
-        if is_home_screen(current_html):
-            return current_html, "agreement_bounced_to_home"
-
-    return current_html, "ok"
+    return current_html
 
 
 def build_final_payload(soup_confirm: BeautifulSoup, target_time_val: str, target_time_text: str) -> dict:
@@ -653,7 +566,7 @@ def build_final_payload(soup_confirm: BeautifulSoup, target_time_val: str, targe
     return final_payload
 
 
-def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str, account_label: str, idx_tag: int) -> bool:
+def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str, account_label: str) -> bool:
     mansion = candidate_raw.get("bcdNm", "")
     facility = candidate_raw.get("icdNm", "")
     use_date = str(candidate_raw.get("useYmd", ""))
@@ -667,25 +580,19 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         log("【安全確認モード】AUTO_BOOK=False のため予約確定POSTはスキップします。")
         return False
 
-    confirm_html, step_status = get_confirm_page(session, candidate_raw, area_bcd)
-    (OUTPUT_DIR / f"confirm_{idx_tag}.html").write_text(confirm_html, encoding="utf-8", errors="replace")
-
-    if step_status != "ok" or is_home_screen(confirm_html):
+    confirm_html = get_confirm_page(session, candidate_raw, area_bcd)
+    if "確認" not in confirm_html and "予約" not in confirm_html:
         info = summarize_html(confirm_html)
-        log(f"【エラー】『{mansion}』の申込/確認遷移で停止 (step={step_status} / {info})。")
+        log(f"【エラー】『{mansion}』の予約確認画面へ進めませんでした ({info})。")
         send_slack(
             f"⚠️ *【港区 予約画面遷移エラー】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *対象*: {slot_info}\n"
-            f"• *段階*: `{step_status}`\n"
             f"• *画面情報*: `{info}`"
         )
         return False
 
     soup_confirm = BeautifulSoup(confirm_html, "html.parser")
-    form_tag = soup_confirm.find("form")
-    post_url = resolve_form_action_url(form_tag)
-    form_action_raw = form_tag.get("action", "") if form_tag else "(no-form)"
 
     raw_time_options = []
     for sel in soup_confirm.find_all("select"):
@@ -717,10 +624,9 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         "User-Agent": "Mozilla/5.0"
     }
 
-    r_final = session.post(post_url, data=final_payload, headers=headers, timeout=10)
+    r_final = session.post(RESERVE_CONFIRM_URL, data=final_payload, headers=headers, timeout=12)
     r_final.encoding = "cp932"
     final_html = r_final.text
-    (OUTPUT_DIR / f"final_{idx_tag}.html").write_text(final_html, encoding="utf-8", errors="replace")
 
     if "完了" in final_html or "受付番号" in final_html or "予約番号" in final_html:
         rsv_no_match = re.search(r'(?:予約番号|受付番号)[：:\s]*([A-Za-z0-9\-]+)', final_html)
@@ -741,7 +647,7 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         return True
     else:
         info = summarize_html(final_html)
-        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした (action='{form_action_raw}' / {info})。")
+        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした ({info})。")
         send_slack(
             f"⚠️ *【港区 予約確定未確認】*\n"
             f"• *アカウント*: {account_label}\n"
@@ -752,7 +658,6 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
 
 
 def build_account_pool() -> list[tuple[str, str, str]]:
-    """利用可能なアカウント一覧を構築"""
     pool = []
     if USER_ID_1 and PASSWORD_1:
         pool.append(("アカウント1", USER_ID_1, PASSWORD_1))
@@ -771,14 +676,14 @@ def main():
     start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
     max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
 
-    log("=== 港区学校施設 高速巡回ボット 起動（単一ランダムアカウント・最後まで完走版） ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 曜日制限: なし / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+    log("=== 港区学校施設 高速巡回ボット 起動 ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
 
     if not windows:
         return
 
     session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=0)
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=1)
     session.mount("https://", adapter)
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -836,7 +741,7 @@ def main():
 
         MAX_BOOKINGS = 5
         booked_count = 0
-        failed_slot_keys: set[tuple] = set()
+        failed_slot_keys = set()
         current_slots = initial_slots
 
         for loop_idx in range(1, MAX_BOOKINGS + 1):
@@ -858,13 +763,13 @@ def main():
             slot_key = (str(target_slot.get("useYmd")), str(target_slot.get("bcd")), str(target_slot.get("icd")), str(target_slot.get("sTime")))
             area_bcd = target_slot["_area_bcd"]
 
-            success = execute_single_booking(session, target_slot, area_bcd, acc_label, loop_idx)
+            success = execute_single_booking(session, target_slot, area_bcd, acc_label)
             if success:
                 booked_count += 1
-                time.sleep(0.4)
+                time.sleep(0.5)
             else:
                 failed_slot_keys.add(slot_key)
-                time.sleep(0.3)
+                time.sleep(0.4)
 
         log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
 
