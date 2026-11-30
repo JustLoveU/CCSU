@@ -6,11 +6,9 @@ from datetime import datetime
 from pathlib import Path
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-# デバッグ出力用ディレクトリ（Actionsの upload-artifact と一致させる）
 OUTPUT_DIR = Path("output")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-# URL設定（環境変数が未設定の場合はデフォルト値を使用）
 BASE_URL = os.environ.get("MINATO_BASE_URL") or "https://web101.rsv.ws-scs.jp/web/index.jsp"
 LOGIN_URL = "https://web101.rsv.ws-scs.jp/web/rsvWTransUserLoginAction.do"
 
@@ -51,45 +49,49 @@ def run_playwright():
         page = context.new_page()
 
         try:
-            # 1. ログイン画面へアクセス
-            print(f"[INFO] ログインページへアクセス中: {LOGIN_URL}")
-            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_load_state("networkidle")
+            # 1. トップページ(index.jsp)からログイン画面へ遷移（最初から確実なルートを通る）
+            print(f"[INFO] トップページへアクセス中: {BASE_URL}")
+            page.goto(BASE_URL, wait_until="networkidle", timeout=30000)
 
-            # 直リンクでセッションエラー画面に飛ばされた場合のフォールバック
             if page.locator("#userId").count() == 0:
-                print("[WARN] ログインフォームが見つかりません。トップページ(index.jsp)経由で再試行します。")
-                save_debug_artifacts(page, "00_direct_access_failed")
-                page.goto(BASE_URL, wait_until="networkidle", timeout=30000)
-                # トップページの「ログイン」リンク・ボタンをクリック
+                print("[INFO] ログイン画面へ遷移中...")
                 page.locator('a:has-text("ログイン"), button:has-text("ログイン")').first.click()
                 page.wait_for_load_state("networkidle")
 
-            # 2. IDとパスワードの入力（提示されたHTMLのid属性を使用）
+            # 2. IDとパスワードの入力（前後の空白・改行を念のため除去）
             print("[INFO] 利用者番号とパスワードを入力中...")
-            page.locator("#userId").fill(USER_ID)
-            page.locator("#password").fill(PASSWORD)
+            page.locator("#userId").fill(USER_ID.strip())
+            page.locator("#password").fill(PASSWORD.strip())
 
-            # 送信直前の状態を念のため保存
+            # 3. 同意チェックボックスにチェックを入れる
+            checkboxes = page.locator('input[type="checkbox"]')
+            count = checkboxes.count()
+            print(f"[INFO] 画面内のチェックボックス検出数: {count}")
+            for i in range(count):
+                cb = checkboxes.nth(i)
+                if cb.is_visible() and not cb.is_checked():
+                    print(f"[INFO] チェックボックス ({i}) にチェックを入れます...")
+                    # ラベル等に隠れている場合も考慮し force=True で確実にチェック
+                    cb.check(force=True)
+
+            # 送信直前の状態を保存（チェックが入ったか確認用）
             save_debug_artifacts(page, "01_before_login")
 
-            # 3. ログインボタン（#btn-go）のクリック
-            # onclick="javascript:submitLogin(...)" によるフォーム送信・画面遷移を待機
+            # 4. ログインボタン（#btn-go）のクリック
             print("[INFO] ログインボタンをクリック中...")
             with page.expect_navigation(wait_until="networkidle", timeout=30000):
                 page.locator("#btn-go").click()
 
-            # 4. ログイン後の状態確認
+            # 5. ログイン後の状態確認
             save_debug_artifacts(page, "02_after_login")
             print(f"[INFO] 遷移後のURL: {page.url}")
             print(f"[INFO] ページタイトル: {page.title()}")
 
-            # ログイン成否の判定（入力欄が消え、ログアウトやマイページ等の要素が出ているか）
             body_text = page.locator("body").inner_text()
             if "ログアウト" in body_text or "マイページ" in body_text or "予約申込" in body_text:
                 print("[SUCCESS] ログインに成功しました！")
             elif "エラー" in body_text or "正しくありません" in body_text or page.locator("#userId").count() > 0:
-                print("[ERROR] ログインに失敗しました（ID/パスワード誤り、またはシステムエラー）。")
+                print("[ERROR] ログインに失敗しました。output/ のスクリーンショットを確認してください。")
                 sys.exit(1)
             else:
                 print("[WARN] ログイン後の画面判定が不明確です。output/ のスクリーンショットを確認してください。")
@@ -114,7 +116,7 @@ def main():
         type=str,
         default="playwright",
         choices=["playwright"],
-        help="実行モード（現在は playwright のみ対応）",
+        help="実行モード",
     )
     args = parser.parse_args()
 
