@@ -121,34 +121,6 @@ def is_japanese_holiday(d: date) -> bool:
     return False
 
 
-def is_allowed_by_time_and_day(slot: dict) -> bool:
-    """
-    平日の予約前提条件: 18:00 以降の枠のみ
-    ※土日祝は時間帯制限なし
-    """
-    use_ymd = str(slot.get("useYmd", "")).strip()
-    if len(use_ymd) != 8 or not use_ymd.isdigit():
-        return False
-    d = date(int(use_ymd[:4]), int(use_ymd[4:6]), int(use_ymd[6:8]))
-    wd = d.weekday()  # 月=0 .. 金=4, 土=5, 日=6
-    if wd in (5, 6) or is_japanese_holiday(d):
-        return True
-
-    s_time = str(slot.get("sTime", "")).strip()
-    digits = "".join(ch for ch in s_time if ch.isdigit())
-    if len(digits) >= 3:
-        hhmm = int(digits[:4].ljust(4, "0"))
-        return True
-
-    s_jtime = str(slot.get("sJTime2", "")).strip()
-    if ":" in s_jtime:
-        hour_part = s_jtime.split(":", 1)[0].strip()
-        if hour_part.isdigit() and int(hour_part) >= 18:
-            return True
-
-    return False
-
-
 def get_weekday_priority(ymd_str: str) -> int:
     """
     曜日優先順位:
@@ -238,10 +210,10 @@ def summarize_html(html: str) -> str:
     return f"title='{title}' / text='{snippet}'"
 
 
-def extract_auth_error_detail(html: str) -> str:
-    """認証失敗画面からエラーメッセージやフォーム要素名を抽出"""
+def extract_auth_error_detail(html: str, resp_url: str = "") -> str:
+    """認証失敗画面からエラーメッセージや画面情報を抽出"""
     if not html:
-        return "(空レスポンス)"
+        return f"(空レスポンス / url={resp_url})"
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     msgs = []
@@ -253,7 +225,7 @@ def extract_auth_error_detail(html: str) -> str:
             if "対応ブラウザ" not in txt and txt not in msgs:
                 msgs.append(txt)
     msg_str = " / ".join(msgs[:3]) if msgs else "(明示エラー文なし)"
-    return f"title='{title}' | msgs='{msg_str}'"
+    return f"url='{resp_url}' | title='{title}' | msgs='{msg_str}'"
 
 
 def is_home_screen(html: str) -> bool:
@@ -437,10 +409,6 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
                 if not is_target_school(mansion):
                     continue
 
-                # 平日18:00以降の条件チェック（土日祝は制限なし）
-                if not is_allowed_by_time_and_day(slot):
-                    continue
-
                 slot_key = (use_ymd, str(slot.get("bcd", "")), str(slot.get("icd", "")), str(slot.get("sTime", "")))
                 if slot_key in seen_slot_keys:
                     continue
@@ -505,6 +473,7 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
 
         jkey_tag = soup.find("input", {"name": "loginJKey"})
         login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
+        log(f"   [login_page] status={r.status_code}, jkey_len={len(login_jkey)}")
 
         payload = [
             ("userId", user_id),
@@ -529,393 +498,8 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
             log(f"=> ★ [{account_label}] ログイン成功（トップ遷移確認）！")
             return True
 
-        detail = extract_auth_error_detail(r_auth.text)
+        detail = extract_auth_error_detail(r_auth.text, str(r_auth.url))
         log(f"=> 【{account_label} ログイン失敗】認証できませんでした ({detail})。")
         send_slack(
             f"🚨 *【港区 認証ログイン失敗】*\n"
             f"• *アカウント*: {account_label}\n"
-            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *詳細*: `{detail}`"
-        )
-        return False
-
-    except Exception as e:
-        log(f"=> 【{account_label} ログイン通信エラー】: {e}")
-        send_slack(
-            f"🚨 *【港区 認証通信エラー】*\n"
-            f"• *アカウント*: {account_label}\n"
-            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *詳細*: `{e}`"
-        )
-        return False
-
-
-def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: str) -> tuple[str, str]:
-    slot_daystart = candidate_raw.get("_search_daystart") or (datetime.now(JST).date() + timedelta(days=START_OFFSET_DAYS)).strftime("%Y-%m-%d")
-
-    search_payload = [
-        ("date", "5"),
-        ("daystart", slot_daystart),
-        ("days", TARGET_DAYS),
-        ("dayofweekClearFlg", "1"),
-        ("timezoneClearFlg", "0"),
-        ("selectAreaBcd", area_bcd),
-        ("selectIcd", ""),
-        ("selectPpsClPpscd", TARGET_PURPOSE),
-        ("displayNo", "pawab2000"),
-        ("displayNoFrm", "pawab2000"),
-        ("timezone", "9"),
-    ]
-
-    session.post(SEARCH_URL, data=search_payload, timeout=8)
-    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=8)
-    r_daily.encoding = "cp932"
-
-    soup_daily = BeautifulSoup(r_daily.text, "html.parser")
-    apply_payload = {tag.get("name"): tag.get("value", "") for tag in soup_daily.find_all("input") if tag.get("name")}
-
-    apply_payload.update({
-        "date": "5",
-        "daystart": slot_daystart,
-        "days": TARGET_DAYS,
-        "dayofweekClearFlg": "1",
-        "timezoneClearFlg": "0",
-        "selectAreaBcd": area_bcd,
-        "selectIcd": "",
-        "selectPpsClPpscd": TARGET_PURPOSE,
-        "selectUseYmd": str(candidate_raw.get("useYmd", "")),
-        "selectBldCd": str(candidate_raw.get("bcd", "")),
-        "selectInstCd": str(candidate_raw.get("icd", "")),
-        "selectPpsCd": str(candidate_raw.get("ppsCd", "")),
-        "selectPpsClsCd": str(candidate_raw.get("ppsClsCd", "")),
-        "selectStimeZoneNo": str(candidate_raw.get("tZoneNo", "")),
-        "selectEtimeZoneNo": str(candidate_raw.get("tZoneNo", "")),
-        "selectStime": str(candidate_raw.get("sTime", "")),
-        "selectEtime": str(candidate_raw.get("eTime", "")),
-        "selectApplyNum": APPLY_NUM,
-        "availableTZoneNo": str(candidate_raw.get("tZoneNo", "")),
-        "availableSTime": str(candidate_raw.get("sTime", "")),
-        "availableETime": str(candidate_raw.get("eTime", "")),
-        "displayNo": "prwrf1000",
-        "displayNoFrm": "prwrc1000"
-    })
-
-    headers = {
-        "Referer": DAILY_URL,
-        "Origin": ORIGIN_URL,
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "Mozilla/5.0"
-    }
-
-    r_apply = session.post(RESERVE_APPLY_URL, data=apply_payload, headers=headers, timeout=10)
-    r_apply.encoding = "cp932"
-    current_html = r_apply.text
-
-    if is_home_screen(current_html):
-        return current_html, "apply_bounced_to_home"
-
-    if "利用規約" in current_html:
-        soup_agree = BeautifulSoup(current_html, "html.parser")
-        agree_payload = {tag.get("name"): tag.get("value", "") for tag in soup_agree.find_all("input") if tag.get("name")}
-        agree_payload["ruleFg"] = "1"
-
-        r_agree = session.post(RESERVE_AGREEMENT_URL, data=agree_payload, headers=headers, timeout=10)
-        r_agree.encoding = "cp932"
-        current_html = r_agree.text
-
-        if is_home_screen(current_html):
-            return current_html, "agreement_bounced_to_home"
-
-    return current_html, "ok"
-
-
-def build_final_payload(soup_confirm: BeautifulSoup, target_time_val: str, target_time_text: str) -> dict:
-    form = soup_confirm.find("form")
-    final_payload = {}
-    if not form:
-        return final_payload
-
-    for tag in form.find_all("input"):
-        name = tag.get("name")
-        if not name:
-            continue
-        itype = tag.get("type", "text").lower()
-        if itype in ["checkbox", "radio"]:
-            if tag.has_attr("checked"):
-                final_payload[name] = tag.get("value", "")
-        elif itype not in ["button", "submit", "reset", "image"]:
-            final_payload[name] = tag.get("value", "")
-
-    for sel in form.find_all("select"):
-        name = sel.get("name")
-        if not name:
-            continue
-        options = sel.find_all("option")
-        if not options:
-            continue
-
-        name_lower = name.lower()
-        has_badminton = any("バドミントン" in opt.get_text() for opt in options)
-        if has_badminton or any(k in name_lower for k in ["pps", "purpose"]):
-            bad_opt = next((opt for opt in options if "バドミントン" in opt.get_text() or TARGET_PURPOSE in opt.get("value", "")), None)
-            final_payload[name] = bad_opt.get("value", "") if bad_opt else TARGET_PURPOSE
-            continue
-
-        has_time = any(re.search(r'\d{1,2}[:時]\d{2}', opt.get_text()) for opt in options)
-        if has_time or any(k in name_lower for k in ["stime", "etime", "tzone", "timezone"]):
-            matched_opt = next((opt for opt in options if opt.get("value") == target_time_val or target_time_text in opt.get_text()), None)
-            final_payload[name] = matched_opt.get("value", "") if matched_opt else target_time_val
-            continue
-
-        sel_opt = sel.find("option", selected=True) or options[0]
-        final_payload[name] = sel_opt.get("value", "")
-
-    final_payload.update({
-        "applyNum": APPLY_NUM,
-        "ninzu": APPLY_NUM,
-        "purpose": TARGET_PURPOSE,
-        "displayNo": "prwea1000",
-        "selectRsvDetailNo": "0",
-    })
-    if target_time_val:
-        final_payload["stimeZoneNo"] = str(target_time_val)
-        final_payload["etimeZoneNo"] = str(target_time_val)
-
-    return final_payload
-
-
-def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str, account_label: str, idx_tag: int) -> bool:
-    mansion = candidate_raw.get("bcdNm", "")
-    facility = candidate_raw.get("icdNm", "")
-    use_date = str(candidate_raw.get("useYmd", ""))
-    date_str = f"{use_date[:4]}-{use_date[4:6]}-{use_date[6:8]}"
-    time_str = f"{candidate_raw.get('sJTime2', '')}〜{candidate_raw.get('eJTime2', '')}"
-    slot_info = f"{date_str} {time_str} | {mansion} ({facility})"
-
-    log(f"★ [{account_label}] 予約手続きを開始: {slot_info}")
-
-    if not AUTO_BOOK:
-        log("【安全確認モード】AUTO_BOOK=False のため予約確定POSTはスキップします。")
-        return False
-
-    confirm_html, step_status = get_confirm_page(session, candidate_raw, area_bcd)
-    (OUTPUT_DIR / f"confirm_{idx_tag}.html").write_text(confirm_html, encoding="utf-8", errors="replace")
-
-    if step_status != "ok" or is_home_screen(confirm_html):
-        info = summarize_html(confirm_html)
-        log(f"【エラー】『{mansion}』の申込/確認遷移で停止 (step={step_status} / {info})。")
-        send_slack(
-            f"⚠️ *【港区 予約画面遷移エラー】*\n"
-            f"• *アカウント*: {account_label}\n"
-            f"• *対象*: {slot_info}\n"
-            f"• *段階*: `{step_status}`\n"
-            f"• *画面情報*: `{info}`"
-        )
-        return False
-
-    soup_confirm = BeautifulSoup(confirm_html, "html.parser")
-    form_tag = soup_confirm.find("form")
-    post_url = resolve_form_action_url(form_tag)
-    form_action_raw = form_tag.get("action", "") if form_tag else "(no-form)"
-
-    raw_time_options = []
-    for sel in soup_confirm.find_all("select"):
-        opts = sel.find_all("option")
-        valid_opts = [
-            (opt.get("value", ""), opt.get_text(strip=True))
-            for opt in opts
-            if opt.get("value") and opt.get("value") != "0" and "選択" not in opt.get_text()
-        ]
-        if any(re.search(r'\d{1,2}[:時]\d{2}', t) for v, t in valid_opts):
-            raw_time_options = valid_opts
-            break
-
-    if raw_time_options:
-        sorted_opts = sort_time_options_by_duration(raw_time_options)
-        target_val, target_text, duration_min = sorted_opts[0]
-        log(f"▶ プルダウン選択肢（全{len(sorted_opts)}個）から【最長時間枠】を選択:")
-        log(f"   ★ 選択枠: 『{target_text}』 (利用時間: {duration_min/60:.1f}時間)")
-    else:
-        target_val = str(candidate_raw.get("tZoneNo", ""))
-        target_text = time_str
-
-    final_payload = build_final_payload(soup_confirm, target_val, target_text)
-
-    headers = {
-        "Referer": DAILY_URL,
-        "Origin": ORIGIN_URL,
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "Mozilla/5.0"
-    }
-
-    r_final = session.post(post_url, data=final_payload, headers=headers, timeout=10)
-    r_final.encoding = "cp932"
-    final_html = r_final.text
-    (OUTPUT_DIR / f"final_{idx_tag}.html").write_text(final_html, encoding="utf-8", errors="replace")
-
-    if "完了" in final_html or "受付番号" in final_html or "予約番号" in final_html:
-        rsv_no_match = re.search(r'(?:予約番号|受付番号)[：:\s]*([A-Za-z0-9\-]+)', final_html)
-        rsv_no = rsv_no_match.group(1) if rsv_no_match else "画面参照"
-
-        log(f"★★★ 【予約完了・{account_label}】 {mansion} / 枠: {target_text} / 予約番号: {rsv_no} ★★★")
-
-        slack_msg = (
-            f"🎉 *【港区 予約完了】*\n"
-            f"• *アカウント*: {account_label}\n"
-            f"• *施設*: {mansion} ({facility})\n"
-            f"• *日時*: {date_str} {target_text}\n"
-            f"• *人数*: {APPLY_NUM}人 (バドミントン)\n"
-            f"• *予約番号*: `{rsv_no}`\n"
-            f"• *確定時刻*: {datetime.now(JST).strftime('%H:%M:%S')}"
-        )
-        send_slack(slack_msg)
-        return True
-    else:
-        info = summarize_html(final_html)
-        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした (action='{form_action_raw}' / {info})。")
-        send_slack(
-            f"⚠️ *【港区 予約確定未確認】*\n"
-            f"• *アカウント*: {account_label}\n"
-            f"• *対象*: {date_str} {target_text} | {mansion} ({facility})\n"
-            f"• *画面情報*: `{info}`"
-        )
-        return False
-
-
-def build_account_pool() -> list[tuple[str, str, str]]:
-    """利用可能なアカウント一覧を構築"""
-    pool = []
-    if USER_ID_1 and PASSWORD_1:
-        pool.append(("アカウント1", USER_ID_1, PASSWORD_1))
-    if USER_ID_2 and PASSWORD_2:
-        pool.append(("アカウント2", USER_ID_2, PASSWORD_2))
-    return pool
-
-
-def main():
-    if not BASE_URL or not ALL_SCHOOLS:
-        log("【エラー】必須環境変数（MINATO_BASE_URL / MINATO_ALL_SCHOOLS）が未設定です。")
-        send_slack("🚨 *【港区 設定エラー】*\n必須環境変数（`MINATO_BASE_URL` または `MINATO_ALL_SCHOOLS`）が未設定です。")
-        sys.exit(1)
-
-    windows, start_ymd, max_ymd = get_search_windows()
-    start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
-    max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
-
-    log("=== 港区学校施設 高速巡回ボット 起動（単一ランダムアカウント・最後まで完走版） ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 平日: 18:00以降 / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
-
-    if not windows:
-        return
-
-    session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=0)
-    session.mount("https://", adapter)
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Referer": INDEX_URL,
-        "Origin": ORIGIN_URL,
-    })
-
-    logged_in = False
-
-    try:
-        session.get(INDEX_URL, timeout=8)
-
-        initial_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=True)
-
-        if not initial_slots:
-            log("=> 全地区で対象枠はありませんでした。ログインせずに終了します。")
-            return
-
-        candidate_lines = []
-        log("=" * 60)
-        log(f"【検知候補リスト（優先順位順: 全 {len(initial_slots)} 件）】")
-        for rank, s in enumerate(initial_slots, 1):
-            use_d = str(s.get('useYmd', ''))
-            d_str = f"{use_d[:4]}-{use_d[4:6]}-{use_d[6:8]}"
-            t_str = f"{s.get('sJTime2', '')}〜{s.get('eJTime2', '')}"
-            fac = s.get('bcdNm', '')
-            rm = s.get('icdNm', '')
-            info_line = f"[{rank}位] {d_str} {t_str} | {fac} ({rm})"
-            log(f"  {info_line}")
-            candidate_lines.append(f"• {info_line}")
-        log("=" * 60)
-
-        if is_maintenance_time():
-            log("【夜間メンテナンス時間帯 (JST 00:00〜05:00)】ログインせずSlack速報のみ送信して終了します。")
-            slack_msg = (
-                f"⚡ *【港区 空き枠検知（夜間メンテ中）】*\n"
-                f"05:01の定期便で自動予約を試みます。\n\n"
-                + "\n".join(candidate_lines)
-            )
-            send_slack(slack_msg)
-            return
-
-        accounts = build_account_pool()
-        if not accounts:
-            log("【エラー】ログイン用認証情報（RSV_USER_ID / RSV_PASSWORD）が未設定です。")
-            send_slack("🚨 *【港区 認証設定エラー】*\nログイン用認証情報（ID / パスワード）が未設定のため予約を実行できません。")
-            return
-
-        # 今回の実行で使うアカウントをランダムに1つだけ選び、最後までそのアカウントで処理する
-        acc_label, acc_uid, acc_pwd = random.choice(accounts)
-        log(f"▶ 今回の実行アカウント: {acc_label}（候補 {len(initial_slots)} 件を最後まで処理）")
-
-        if not login_with_account(session, acc_label, acc_uid, acc_pwd):
-            return
-        logged_in = True
-
-        MAX_BOOKINGS = 5
-        booked_count = 0
-        failed_slot_keys: set[tuple] = set()
-        current_slots = initial_slots
-
-        for loop_idx in range(1, MAX_BOOKINGS + 1):
-            if booked_count > 0:
-                log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
-                current_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=False)
-
-            valid_slots = []
-            for s in current_slots:
-                key = (str(s.get("useYmd")), str(s.get("bcd")), str(s.get("icd")), str(s.get("sTime")))
-                if key not in failed_slot_keys:
-                    valid_slots.append(s)
-
-            if not valid_slots:
-                log("=> 対象枠がすべて完了したためループを終了します。")
-                break
-
-            target_slot = valid_slots[0]
-            slot_key = (str(target_slot.get("useYmd")), str(target_slot.get("bcd")), str(target_slot.get("icd")), str(target_slot.get("sTime")))
-            area_bcd = target_slot["_area_bcd"]
-
-            success = execute_single_booking(session, target_slot, area_bcd, acc_label, loop_idx)
-            if success:
-                booked_count += 1
-                time.sleep(0.4)
-            else:
-                failed_slot_keys.add(slot_key)
-                time.sleep(0.3)
-
-        log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
-
-    except Exception as e:
-        tb_short = "".join(traceback.format_exc().splitlines()[-4:])
-        log(f"【致命的エラー】予期せぬ例外が発生しました: {e}")
-        send_slack(
-            f"🚨 *【港区 予期せぬエラー発生】*\n"
-            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *例外*: `{type(e).__name__}: {e}`\n"
-            f"• *トレース*: ```{tb_short}```"
-        )
-        raise
-
-    finally:
-        if logged_in:
-            logout(session)
-        log("=== 巡回処理 終了 ===")
-
-
-if __name__ == "__main__":
-    main()
