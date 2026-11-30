@@ -41,7 +41,7 @@ jobs:
           SHINAGAWA_TIER1_SCHOOLS: ${{ secrets.SHINAGAWA_TIER1_SCHOOLS }}
           SHINAGAWA_TIER2_SCHOOLS: ${{ secrets.SHINAGAWA_TIER2_SCHOOLS }}
           SHINAGAWA_EXCLUDE_SCHOOLS: ${{ secrets.SHINAGAWA_EXCLUDE_SCHOOLS }}
-          TLSLACK_WEBHOOK_URL: ${{ secrets.TLSLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_URL: ${{ secrets.TLSLACK_WEBHOOK_URL }}
 
         run: |
           python check_shinagawa.py \
