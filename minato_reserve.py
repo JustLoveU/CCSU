@@ -398,21 +398,43 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
         return False
 
     try:
-        session.get(INDEX_URL, timeout=10)
         r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
 
-        jkey_tag = soup.find("input", {"name": "loginJKey"})
-        login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
+        form = soup.find("form")
+        form_action = form.get("action", "") if form else "(no-form)"
+        input_preview = []
+        hidden_defaults = {}
+        login_jkey = ""
 
-        payload = [
+        for tag in soup.find_all("input"):
+            name = tag.get("name")
+            if not name:
+                continue
+            val = tag.get("value", "")
+            itype = tag.get("type", "text").lower()
+            if name == "loginJKey":
+                login_jkey = val
+                input_preview.append(f"loginJKey(len={len(val)})")
+                continue
+            if "pass" in name.lower():
+                input_preview.append(f"{name}(secret)")
+                continue
+            input_preview.append(f"{name}={val!r}")
+            if itype not in ["button", "submit", "reset", "image"] and name not in ("userId", "password", "displayNo", "fcflg"):
+                hidden_defaults[name] = val
+
+        log(f"   [form] action={form_action!r} | inputs=[{', '.join(input_preview)}]")
+
+        payload = list(hidden_defaults.items())
+        payload.extend([
             ("userId", user_id),
             ("password", password),
             ("fcflg", ""),
             ("displayNo", "pawab2100"),
             ("loginJKey", login_jkey),
-        ]
+        ])
         for ch in password:
             payload.append(("loginCharPass", ch))
 
