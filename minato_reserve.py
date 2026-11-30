@@ -206,7 +206,7 @@ def summarize_html(html: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
-    snippet = body_text[:160]
+    snippet = body_text[:150]
     return f"title='{title}' / text='{snippet}'"
 
 
@@ -217,6 +217,20 @@ def is_home_screen(html: str) -> bool:
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     return "ホーム画面" in title
+
+
+def resolve_form_action_url(form_tag) -> str:
+    """フォームの action 属性から送信先URLを解決"""
+    if not form_tag:
+        return RESERVE_CONFIRM_URL
+    action = (form_tag.get("action") or "").strip()
+    if not action:
+        return RESERVE_CONFIRM_URL
+    if action.startswith("http://") or action.startswith("https://"):
+        return action
+    if action.startswith("/"):
+        return f"{ORIGIN_URL}{action}"
+    return urllib.parse.urljoin(f"{BASE_URL}/", action)
 
 
 def is_target_school(name: str) -> bool:
@@ -472,7 +486,6 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
 
 
 def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: str) -> tuple[str, str]:
-    """予約申込・規約同意を経て予約確認HTMLを取得。戻り値: (html, step_status)"""
     slot_daystart = candidate_raw.get("_search_daystart") or (datetime.now(JST).date() + timedelta(days=START_OFFSET_DAYS)).strftime("%Y-%m-%d")
 
     search_payload = [
@@ -629,7 +642,7 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
     confirm_html, step_status = get_confirm_page(session, candidate_raw, area_bcd)
     (OUTPUT_DIR / f"confirm_{idx_tag}.html").write_text(confirm_html, encoding="utf-8", errors="replace")
 
-    if step_status != "ok" or ("確認" not in confirm_html and "予約" not in confirm_html):
+    if step_status != "ok" or is_home_screen(confirm_html):
         info = summarize_html(confirm_html)
         log(f"【エラー】『{mansion}』の申込/確認遷移で停止 (step={step_status} / {info})。")
         send_slack(
@@ -642,6 +655,11 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         return False
 
     soup_confirm = BeautifulSoup(confirm_html, "html.parser")
+    form_tag = soup_confirm.find("form")
+    post_url = resolve_form_action_url(form_tag)
+    form_action_raw = form_tag.get("action", "") if form_tag else "(no-form)"
+    input_names = [t.get("name") for t in soup_confirm.find_all("input") if t.get("name")] if form_tag else []
+    select_names = [s.get("name") for s in soup_confirm.find_all("select") if s.get("name")] if form_tag else []
 
     raw_time_options = []
     for sel in soup_confirm.find_all("select"):
@@ -673,7 +691,7 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         "User-Agent": "Mozilla/5.0"
     }
 
-    r_final = session.post(RESERVE_CONFIRM_URL, data=final_payload, headers=headers, timeout=10)
+    r_final = session.post(post_url, data=final_payload, headers=headers, timeout=10)
     r_final.encoding = "cp932"
     final_html = r_final.text
     (OUTPUT_DIR / f"final_{idx_tag}.html").write_text(final_html, encoding="utf-8", errors="replace")
@@ -697,12 +715,14 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         return True
     else:
         info = summarize_html(final_html)
-        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした ({info})。")
+        diag_info = f"action='{form_action_raw}' / inputs={input_names[:8]} / selects={select_names}"
+        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした ({info} | {diag_info})。")
         send_slack(
             f"⚠️ *【港区 予約確定未確認】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *対象*: {date_str} {target_text} | {mansion} ({facility})\n"
-            f"• *画面情報*: `{info}`"
+            f"• *画面情報*: `{info}`\n"
+            f"• *フォーム*: `{diag_info}`"
         )
         return False
 
