@@ -140,7 +140,7 @@ def is_allowed_by_time_and_day(slot: dict) -> bool:
     if len(digits) >= 3:
         hhmm = int(digits[:4].ljust(4, "0"))
         #if hhmm >= 1800:
-            return True
+        return True
 
     s_jtime = str(slot.get("sJTime2", "")).strip()
     if ":" in s_jtime:
