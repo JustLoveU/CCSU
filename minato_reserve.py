@@ -6,9 +6,10 @@ import sys
 import re
 import json
 import time
+import random
 import calendar
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
 
 import requests
@@ -16,14 +17,42 @@ from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
+try:
+    import jpholiday
+except ImportError:
+    jpholiday = None
+
 load_dotenv()
 
-# ==================== 環境変数・設定読込 ====================
-def parse_csv_env(key: str) -> list[str]:
-    val = os.getenv(key, "")
-    return [x.strip() for x in val.split(",") if x.strip()]
 
-BASE_URL = os.getenv("MINATO_BASE_URL", "").rstrip("/")
+# ==================== 環境変数・設定読込 ====================
+def clean_env(key: str, default: str = "") -> str:
+    """環境変数の前後空白および誤って含まれた引用符を除去"""
+    return os.getenv(key, default).strip().strip('"').strip("'").strip()
+
+
+def extract_clean_url(raw_val: str) -> str:
+    """Markdownリンクや引用符が混入していても純粋な https://... のみを抽出"""
+    val = raw_val.strip().strip('"').strip("'").strip()
+    m = re.search(r'https?://[^\s\]\)\>"\']+', val)
+    if m:
+        return m.group(0).rstrip("/")
+    return val.rstrip("/")
+
+
+def normalize_base_url(key: str) -> str:
+    url = extract_clean_url(clean_env(key))
+    if url and not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    return url
+
+
+def parse_csv_env(key: str) -> list[str]:
+    val = clean_env(key)
+    return [x.strip().strip('"').strip("'").strip() for x in val.split(",") if x.strip().strip('"').strip("'").strip()]
+
+
+BASE_URL = normalize_base_url("MINATO_BASE_URL")
 parsed_base = urllib.parse.urlparse(BASE_URL)
 ORIGIN_URL = f"{parsed_base.scheme}://{parsed_base.netloc}" if BASE_URL else ""
 
@@ -40,11 +69,18 @@ RESERVE_APPLY_URL = f"{BASE_URL}/rsvWOpeReservedApplyAction.do"
 RESERVE_AGREEMENT_URL = f"{BASE_URL}/rsvWInstUseruleRsvApplyAction.do"
 RESERVE_CONFIRM_URL = f"{BASE_URL}/rsvWInstRsvApplyAction.do"
 
-USER_ID = os.getenv("RSV_USER_ID", "")
-PASSWORD = os.getenv("RSV_PASSWORD", "")
+# アカウント設定（第1・第2アカウント）
+USER_ID_1 = clean_env("RSV_USER_ID") or clean_env("MINATO_USER_ID")
+PASSWORD_1 = clean_env("RSV_PASSWORD") or clean_env("MINATO_PASSWORD")
+USER_ID_2 = clean_env("RSV_USER_ID2") or clean_env("MINATO_USER_ID2")
+PASSWORD_2 = (
+    clean_env("RSV_PASSWORD2")
+    or clean_env("MINATO_PASSWORD2")
+    or PASSWORD_1
+)
 
 # Slack Incoming Webhook 設定
-SLACK_WEBHOOK_URL = os.getenv("TLSLACK_WEBHOOK_URL", "")
+SLACK_WEBHOOK_URL = extract_clean_url(clean_env("SLACK_WEBHOOK_URL"))
 
 # 学校リスト（Secrets / 環境変数から読込）
 ALL_SCHOOLS = set(parse_csv_env("MINATO_ALL_SCHOOLS"))
@@ -53,7 +89,6 @@ PRIORITY_ORDER = parse_csv_env("MINATO_PRIORITY_SCHOOLS")
 
 START_OFFSET_DAYS = 3                   # 検索開始日: 3日先から
 TARGET_DAYS = "31"                      # 1回あたりの検索期間上限
-TARGET_WEEKDAYS = "3,5,6,7,9"           # 水,金,土,日,祝
 TARGET_PURPOSE = "2010_2010040"         # バドミントン
 APPLY_NUM = "10"
 
@@ -76,6 +111,38 @@ JST = timezone(timedelta(hours=9))
 def is_maintenance_time() -> bool:
     """JST 00:00 〜 04:59 のシステムメンテナンス時間帯か判定"""
     return 0 <= datetime.now(JST).hour < 5
+
+
+def is_japanese_holiday(d: date) -> bool:
+    """祝日判定（jpholiday 利用可能時はそちらを使用）"""
+    if jpholiday is not None:
+        return bool(jpholiday.is_holiday(d))
+    return False
+
+
+def get_weekday_priority(ymd_str: str) -> int:
+    """
+    曜日優先順位:
+      土(0) -> 日(1) -> 祝(2) -> 水(3) -> 金(4) -> 木(5) -> 火(6) -> 月(7)
+    """
+    if len(ymd_str) != 8 or not ymd_str.isdigit():
+        return 99
+    d = date(int(ymd_str[:4]), int(ymd_str[4:6]), int(ymd_str[6:8]))
+    wd = d.weekday()  # 月=0, 火=1, 水=2, 木=3, 金=4, 土=5, 日=6
+    if wd == 5:
+        return 0
+    if wd == 6:
+        return 1
+    if is_japanese_holiday(d):
+        return 2
+    weekday_rank = {
+        2: 3,  # 水
+        4: 4,  # 金
+        3: 5,  # 木
+        1: 6,  # 火
+        0: 7,  # 月
+    }
+    return weekday_rank.get(wd, 99)
 
 
 def get_search_windows() -> tuple[list[tuple[str, str]], str, str]:
@@ -145,6 +212,7 @@ def is_target_school(name: str) -> bool:
 
 
 def get_school_priority(slot: dict) -> tuple:
+    """優先度ソート: (学校優先度, 曜日優先度[土日祝水金木火月], 利用日昇順, 開始時刻昇順)"""
     mansion = slot.get("bcdNm", "").strip()
     priority_score = 999
     for idx, p_name in enumerate(PRIORITY_ORDER):
@@ -158,8 +226,9 @@ def get_school_priority(slot: dict) -> tuple:
                 break
 
     use_date = str(slot.get("useYmd", "99999999"))
+    wd_prio = get_weekday_priority(use_date)
     start_time = str(slot.get("sTime", "9999"))
-    return (priority_score, use_date, start_time)
+    return (priority_score, wd_prio, use_date, start_time)
 
 
 def sort_time_options_by_duration(options: list[tuple[str, str]]) -> list[tuple[str, str, int]]:
@@ -234,21 +303,20 @@ def fetch_all_slots_paged(session: requests.Session, form_data: dict, limit_max:
 
 
 def search_district_slots(session: requests.Session, area_bcd: str, daystart: str, days: str) -> list[dict]:
+    # 曜日制限なし（dayofweek パラメータを送信しない）
     search_payload = [
         ("date", "5"),
         ("daystart", daystart),
         ("days", days),
-        ("dayofweekClearFlg", "0"),
+        ("dayofweekClearFlg", "1"),
         ("timezoneClearFlg", "0"),
         ("selectAreaBcd", area_bcd),
         ("selectIcd", ""),
         ("selectPpsClPpscd", TARGET_PURPOSE),
         ("displayNo", "pawab2000"),
         ("displayNoFrm", "pawab2000"),
+        ("timezone", "9"),
     ]
-    for w in TARGET_WEEKDAYS.split(","):
-        search_payload.append(("dayofweek", w))
-    search_payload.append(("timezone", "9"))
 
     session.post(SEARCH_URL, data=search_payload, timeout=10)
 
@@ -308,8 +376,16 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
     return detected_slots
 
 
-def login(session: requests.Session) -> bool:
-    log("▶ 認証ログインを実行します...")
+def logout(session: requests.Session):
+    try:
+        session.post(LOGOUT_URL, data={"displayNo": "pawab2000"}, timeout=5)
+        log("=> ログアウト完了（セッション破棄）")
+    except Exception as e:
+        log(f"ログアウト通信エラー: {e}")
+
+
+def login_with_account(session: requests.Session, account_label: str, user_id: str, password: str) -> bool:
+    log(f"▶ [{account_label}] 認証ログインを実行します...")
 
     r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
     r.encoding = "cp932"
@@ -319,32 +395,24 @@ def login(session: requests.Session) -> bool:
     login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
 
     payload = [
-        ("userId", USER_ID),
-        ("password", PASSWORD),
+        ("userId", user_id),
+        ("password", password),
         ("fcflg", ""),
         ("displayNo", "pawab2100"),
         ("loginJKey", login_jkey),
     ]
-    for ch in PASSWORD:
+    for ch in password:
         payload.append(("loginCharPass", ch))
 
     r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
     r_auth.encoding = "cp932"
 
     if "ログアウト" in r_auth.text:
-        log("=> ★ ログイン成功！")
+        log(f"=> ★ [{account_label}] ログイン成功！")
         return True
     else:
-        log("=> 【ログイン失敗】認証できませんでした。")
+        log(f"=> 【{account_label} ログイン失敗】認証できませんでした。")
         return False
-
-
-def logout(session: requests.Session):
-    try:
-        session.post(LOGOUT_URL, data={"displayNo": "pawab2000"}, timeout=5)
-        log("=> ログアウト完了（セッション破棄）")
-    except Exception as e:
-        log(f"ログアウト通信エラー: {e}")
 
 
 def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: str) -> str:
@@ -354,17 +422,15 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         ("date", "5"),
         ("daystart", slot_daystart),
         ("days", TARGET_DAYS),
-        ("dayofweekClearFlg", "0"),
+        ("dayofweekClearFlg", "1"),
         ("timezoneClearFlg", "0"),
         ("selectAreaBcd", area_bcd),
         ("selectIcd", ""),
         ("selectPpsClPpscd", TARGET_PURPOSE),
         ("displayNo", "pawab2000"),
         ("displayNoFrm", "pawab2000"),
+        ("timezone", "9"),
     ]
-    for w in TARGET_WEEKDAYS.split(","):
-        search_payload.append(("dayofweek", w))
-    search_payload.append(("timezone", "9"))
 
     session.post(SEARCH_URL, data=search_payload, timeout=10)
     r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
@@ -377,7 +443,7 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         "date": "5",
         "daystart": slot_daystart,
         "days": TARGET_DAYS,
-        "dayofweekClearFlg": "0",
+        "dayofweekClearFlg": "1",
         "timezoneClearFlg": "0",
         "selectAreaBcd": area_bcd,
         "selectIcd": "",
@@ -477,7 +543,7 @@ def build_final_payload(soup_confirm: BeautifulSoup, target_time_val: str, targe
     return final_payload
 
 
-def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str) -> bool:
+def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str, account_label: str) -> bool:
     mansion = candidate_raw.get("bcdNm", "")
     facility = candidate_raw.get("icdNm", "")
     use_date = str(candidate_raw.get("useYmd", ""))
@@ -485,7 +551,7 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
     time_str = f"{candidate_raw.get('sJTime2', '')}〜{candidate_raw.get('eJTime2', '')}"
     slot_info = f"{date_str} {time_str} | {mansion} ({facility})"
 
-    log(f"★ 予約手続きを開始: {slot_info}")
+    log(f"★ [{account_label}] 予約手続きを開始: {slot_info}")
 
     if not AUTO_BOOK:
         log("【安全確認モード】AUTO_BOOK=False のため予約確定POSTはスキップします。")
@@ -536,10 +602,11 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         rsv_no_match = re.search(r'(?:予約番号|受付番号)[：:\s]*([A-Za-z0-9\-]+)', final_html)
         rsv_no = rsv_no_match.group(1) if rsv_no_match else "画面参照"
 
-        log(f"★★★ 【予約完了】 {mansion} / 枠: {target_text} / 予約番号: {rsv_no} ★★★")
+        log(f"★★★ 【予約完了・{account_label}】 {mansion} / 枠: {target_text} / 予約番号: {rsv_no} ★★★")
 
         slack_msg = (
             f"🎉 *【港区 予約完了】*\n"
+            f"• *アカウント*: {account_label}\n"
             f"• *施設*: {mansion} ({facility})\n"
             f"• *日時*: {date_str} {target_text}\n"
             f"• *人数*: {APPLY_NUM}人 (バドミントン)\n"
@@ -553,6 +620,16 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         return False
 
 
+def build_account_pool() -> list[tuple[str, str, str]]:
+    """利用可能なアカウント一覧を構築"""
+    pool = []
+    if USER_ID_1 and PASSWORD_1:
+        pool.append(("アカウント1", USER_ID_1, PASSWORD_1))
+    if USER_ID_2 and PASSWORD_2:
+        pool.append(("アカウント2", USER_ID_2, PASSWORD_2))
+    return pool
+
+
 def main():
     if not BASE_URL or not ALL_SCHOOLS:
         log("【エラー】必須環境変数（MINATO_BASE_URL / MINATO_ALL_SCHOOLS）が未設定です。")
@@ -562,8 +639,8 @@ def main():
     start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
     max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
 
-    log("=== 港区学校施設 高速巡回ボット 起動 ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+    log("=== 港区学校施設 高速巡回ボット 起動（全曜日対応・2アカウント分散版） ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 曜日制限: なし / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
 
     if not windows:
         return
@@ -577,7 +654,7 @@ def main():
         "Origin": ORIGIN_URL,
     })
 
-    logged_in = False
+    current_account_idx: int | None = None
 
     try:
         session.get(INDEX_URL, timeout=8)
@@ -612,9 +689,22 @@ def main():
             send_slack(slack_msg)
             return
 
-        if not login(session):
+        accounts = build_account_pool()
+        if not accounts:
+            log("【エラー】ログイン用認証情報（RSV_USER_ID / RSV_PASSWORD）が未設定です。")
             return
-        logged_in = True
+
+        # 候補数 N に応じ、前半 (N + 1) // 2 件をランダムに選んだ開始アカウントで予約し、残りをもう一方のアカウントで予約
+        total_candidates = len(initial_slots)
+        first_half_count = (total_candidates + 1) // 2
+        if len(accounts) >= 2:
+            first_idx = random.choice([0, 1])
+            second_idx = 1 - first_idx
+            log(f"▶ 2アカウント分散割当: 前半 {first_half_count}/{total_candidates} 件 → {accounts[first_idx][0]} / 後半 → {accounts[second_idx][0]}")
+        else:
+            first_idx = 0
+            second_idx = 0
+            log(f"▶ 単一アカウント運用: 全 {total_candidates} 件 → {accounts[0][0]}")
 
         MAX_BOOKINGS = 5
         booked_count = 0
@@ -634,11 +724,23 @@ def main():
                 log("=> 対象枠がすべて完了したためループを終了します。")
                 break
 
+            # 確定済み件数（booked_count）に基づき、前半枠か後半枠かを判定
+            desired_acc_idx = first_idx if booked_count < first_half_count else second_idx
+            acc_label, acc_uid, acc_pwd = accounts[desired_acc_idx]
+
+            if current_account_idx != desired_acc_idx:
+                if current_account_idx is not None:
+                    logout(session)
+                if not login_with_account(session, acc_label, acc_uid, acc_pwd):
+                    current_account_idx = None
+                    return
+                current_account_idx = desired_acc_idx
+
             target_slot = valid_slots[0]
             slot_key = (str(target_slot.get("useYmd")), str(target_slot.get("bcd")), str(target_slot.get("icd")), str(target_slot.get("sTime")))
             area_bcd = target_slot["_area_bcd"]
 
-            success = execute_single_booking(session, target_slot, area_bcd)
+            success = execute_single_booking(session, target_slot, area_bcd, acc_label)
             if success:
                 booked_count += 1
                 time.sleep(0.6)
@@ -649,7 +751,7 @@ def main():
         log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
 
     finally:
-        if logged_in:
+        if current_account_idx is not None:
             logout(session)
         log("=== 巡回処理 終了 ===")
 
