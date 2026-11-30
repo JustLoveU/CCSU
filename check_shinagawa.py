@@ -8,6 +8,7 @@ import json
 import time
 import calendar
 import argparse
+import traceback
 import urllib.parse
 from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
@@ -182,7 +183,7 @@ def send_slack(text: str):
         return
 
     try:
-        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=10)
+        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=10)
         if res.status_code == 200:
             log("=> ★ Slack通知を送信しました！")
         else:
@@ -300,7 +301,6 @@ def fetch_all_slots_paged(session: requests.Session, form_data: dict, limit_max:
 
 
 def search_district_slots(session: requests.Session, area_bcd: str, daystart: str, days: str) -> list[dict]:
-    # 曜日制限なし（dayofweek パラメータを送信しない）
     search_payload = [
         ("date", "4"),
         ("daystart", daystart),
@@ -384,31 +384,45 @@ def scan_specified_districts(
 def login(session: requests.Session) -> bool:
     log("▶ 品川区システムへ認証ログインを実行します...")
 
-    r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
-    r.encoding = "cp932"
-    soup = BeautifulSoup(r.text, "html.parser")
+    try:
+        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
+        r.encoding = "cp932"
+        soup = BeautifulSoup(r.text, "html.parser")
 
-    jkey_tag = soup.find("input", {"name": "loginJKey"})
-    login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
+        jkey_tag = soup.find("input", {"name": "loginJKey"})
+        login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
 
-    payload = [
-        ("userId", USER_ID),
-        ("password", PASSWORD),
-        ("fcflg", ""),
-        ("displayNo", "pawab2100"),
-        ("loginJKey", login_jkey),
-    ]
-    for ch in PASSWORD:
-        payload.append(("loginCharPass", ch))
+        payload = [
+            ("userId", USER_ID),
+            ("password", PASSWORD),
+            ("fcflg", ""),
+            ("displayNo", "pawab2100"),
+            ("loginJKey", login_jkey),
+        ]
+        for ch in PASSWORD:
+            payload.append(("loginCharPass", ch))
 
-    r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
-    r_auth.encoding = "cp932"
+        r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
+        r_auth.encoding = "cp932"
 
-    if "ログアウト" in r_auth.text:
-        log("=> ★ ログイン成功！")
-        return True
-    else:
-        log("=> 【ログイン失敗】認証できませんでした。")
+        if "ログアウト" in r_auth.text:
+            log("=> ★ ログイン成功！")
+            return True
+        else:
+            log("=> 【ログイン失敗】認証できませんでした。")
+            send_slack(
+                f"🚨 *【品川区 認証ログイン失敗】*\n"
+                f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"• *理由*: ID/パスワード不一致または認証拒否の可能性があります。"
+            )
+            return False
+    except Exception as e:
+        log(f"=> 【ログイン通信エラー】: {e}")
+        send_slack(
+            f"🚨 *【品川区 認証通信エラー】*\n"
+            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"• *詳細*: `{e}`"
+        )
         return False
 
 
@@ -565,6 +579,11 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
     confirm_html = get_confirm_page(session, candidate_raw, area_bcd)
     if "確認" not in confirm_html and "予約" not in confirm_html:
         log(f"【エラー】『{mansion}』の予約確認画面へ進めませんでした。")
+        send_slack(
+            f"⚠️ *【品川区 予約画面遷移エラー】*\n"
+            f"• *対象*: {slot_info}\n"
+            f"• *理由*: 予約確認画面へ進めませんでした。"
+        )
         return False
 
     soup_confirm = BeautifulSoup(confirm_html, "html.parser")
@@ -621,6 +640,11 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         return True
     else:
         log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした。")
+        send_slack(
+            f"⚠️ *【品川区 予約確定未確認】*\n"
+            f"• *対象*: {date_str} {target_text} | {mansion} ({facility}) [{tier_label}]\n"
+            f"• *理由*: 完了画面キーワードが確認できませんでした。"
+        )
         return False
 
 
@@ -633,6 +657,7 @@ def parse_args():
 def main():
     if not BASE_URL or (not TIER1_SCHOOLS and not TIER2_SCHOOLS):
         log("【エラー】必須環境変数（SHINAGAWA_BASE_URL / 対象校リスト）が未設定です。")
+        send_slack("🚨 *【品川区 設定エラー】*\n必須環境変数（`SHINAGAWA_BASE_URL` または対象校リスト）が未設定です。")
         sys.exit(1)
 
     args = parse_args()
@@ -653,6 +678,7 @@ def main():
 
     if not USER_ID or not PASSWORD:
         log("【エラー】認証情報（SHINAGAWA_USER_ID / SHINAGAWA_PASSWORD）が未設定です。")
+        send_slack("🚨 *【品川区 認証設定エラー】*\nログイン用認証情報（`SHINAGAWA_USER_ID` / `SHINAGAWA_PASSWORD`）が未設定のため予約を実行できません。")
         return
 
     session = requests.Session()
@@ -735,6 +761,17 @@ def main():
                 time.sleep(0.5)
 
         log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
+
+    except Exception as e:
+        tb_short = "".join(traceback.format_exc().splitlines()[-4:])
+        log(f"【致命的エラー】予期せぬ例外が発生しました: {e}")
+        send_slack(
+            f"🚨 *【品川区 予期せぬエラー発生】*\n"
+            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"• *例外*: `{type(e).__name__}: {e}`\n"
+            f"• *トレース*: ```{tb_short}```"
+        )
+        raise
 
     finally:
         if logged_in:
