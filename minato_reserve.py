@@ -204,6 +204,19 @@ def summarize_html(html: str) -> str:
     return f"title='{title}' / text='{body_text[:150]}'"
 
 
+def resolve_form_action_url(form_tag, fallback_url: str) -> str:
+    if not form_tag:
+        return fallback_url
+    action = (form_tag.get("action") or "").strip()
+    if not action:
+        return fallback_url
+    if action.startswith("http://") or action.startswith("https://"):
+        return action
+    if action.startswith("/"):
+        return f"{ORIGIN_URL}{action}"
+    return urllib.parse.urljoin(f"{BASE_URL}/", action)
+
+
 def is_target_school(name: str) -> bool:
     clean_name = name.strip()
     if not clean_name:
@@ -398,16 +411,19 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
         return False
 
     try:
+        session.get(INDEX_URL, timeout=10)
         r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
 
         form = soup.find("form")
-        form_action = form.get("action", "") if form else "(no-form)"
-        input_preview = []
-        hidden_defaults = {}
-        login_jkey = ""
+        form_action_url = resolve_form_action_url(form, LOGIN_URL)
 
+        login_jkey = ""
+        recaptcha_token = ""
+        extra_fields = []
+
+        # メッセージ文言用フィールド（e410xxx / e412xxx / e520xxx）を除いた入力値を収集
         for tag in soup.find_all("input"):
             name = tag.get("name")
             if not name:
@@ -416,21 +432,18 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
             itype = tag.get("type", "text").lower()
             if name == "loginJKey":
                 login_jkey = val
-                input_preview.append(f"loginJKey(len={len(val)})")
+            elif name == "recaptchaToken":
+                recaptcha_token = val
+            elif re.match(r"^e\d{6}$", name):
                 continue
-            if "pass" in name.lower():
-                input_preview.append(f"{name}(secret)")
-                continue
-            input_preview.append(f"{name}={val!r}")
-            if itype not in ["button", "submit", "reset", "image"] and name not in ("userId", "password", "displayNo", "fcflg"):
-                hidden_defaults[name] = val
+            elif itype not in ["button", "submit", "reset", "image"] and name not in ("userId", "password", "fcflg", "displayNo", "loginCharPass"):
+                extra_fields.append((name, val))
 
-        log(f"   [form] action={form_action!r} | inputs=[{', '.join(input_preview)}]")
-
-        payload = list(hidden_defaults.items())
+        payload = list(extra_fields)
         payload.extend([
             ("userId", user_id),
             ("password", password),
+            ("recaptchaToken", recaptcha_token),
             ("fcflg", ""),
             ("displayNo", "pawab2100"),
             ("loginJKey", login_jkey),
@@ -438,20 +451,27 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
         for ch in password:
             payload.append(("loginCharPass", ch))
 
-        r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
-        r_auth.encoding = "cp932"
+        # まずフォームの action URL（index.jsp 等）へ送信し、未認証なら LOGIN_URL へ送信
+        candidate_urls = [form_action_url]
+        if LOGIN_URL not in candidate_urls:
+            candidate_urls.append(LOGIN_URL)
 
-        if is_authenticated_html(r_auth.text):
-            log(f"=> ★ [{account_label}] ログイン成功！")
-            return True
+        last_html = ""
+        for target_url in candidate_urls:
+            r_auth = session.post(target_url, data=payload, timeout=10)
+            r_auth.encoding = "cp932"
+            last_html = r_auth.text
+            if is_authenticated_html(last_html):
+                log(f"=> ★ [{account_label}] ログイン成功！")
+                return True
 
-        r_top = session.get(INDEX_URL, timeout=10)
-        r_top.encoding = "cp932"
-        if is_authenticated_html(r_top.text):
-            log(f"=> ★ [{account_label}] ログイン成功（トップ遷移確認）！")
-            return True
+            r_top = session.get(INDEX_URL, timeout=10)
+            r_top.encoding = "cp932"
+            if is_authenticated_html(r_top.text):
+                log(f"=> ★ [{account_label}] ログイン成功（トップ遷移確認）！")
+                return True
 
-        info = summarize_html(r_auth.text)
+        info = summarize_html(last_html)
         log(f"=> 【{account_label} ログイン失敗】認証できませんでした ({info})。")
         send_slack(
             f"🚨 *【港区 認証ログイン失敗】*\n"
