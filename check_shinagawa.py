@@ -183,7 +183,7 @@ def send_slack(text: str):
         return
 
     try:
-        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=10)
+        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=8)
         if res.status_code == 200:
             log("=> ★ Slack通知を送信しました！")
         else:
@@ -193,12 +193,6 @@ def send_slack(text: str):
 
 
 def get_school_rank(mansion: str) -> int | None:
-    """
-    学校ランク判定:
-      - 除外校または対象外: None
-      - 第一梯隊: 0 (最優先)
-      - 第二梯隊: 1 〜 N (環境変数定義順)
-    """
     clean_name = mansion.strip()
     if not clean_name:
         return None
@@ -221,7 +215,6 @@ def get_school_rank(mansion: str) -> int | None:
 
 
 def get_slot_priority(slot: dict) -> tuple:
-    """優先度ソート: (学校ランク昇順, 曜日優先度[土日祝水金木火月], 利用日昇順, 開始時刻昇順)"""
     rank = slot.get("_priority_rank", 999)
     use_date = str(slot.get("useYmd", "99999999"))
     wd_prio = get_weekday_priority(use_date)
@@ -269,7 +262,7 @@ def fetch_all_slots_paged(session: requests.Session, form_data: dict, limit_max:
         form_data["offset"] = offset
         encoded = urllib.parse.urlencode(form_data, doseq=True)
 
-        r_ajax = session.post(AJAX_URL, data=encoded, headers=headers, timeout=10)
+        r_ajax = session.post(AJAX_URL, data=encoded, headers=headers, timeout=8)
         r_ajax.encoding = "cp932"
 
         try:
@@ -314,9 +307,9 @@ def search_district_slots(session: requests.Session, area_bcd: str, daystart: st
         ("displayNoFrm", "pawab2000"),
     ]
 
-    session.post(SEARCH_URL, data=search_payload, timeout=10)
+    session.post(SEARCH_URL, data=search_payload, timeout=8)
 
-    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
+    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=8)
     r_daily.encoding = "cp932"
 
     form_data = extract_form_data(r_daily.text)
@@ -385,7 +378,7 @@ def login(session: requests.Session) -> bool:
     log("▶ 品川区システムへ認証ログインを実行します...")
 
     try:
-        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
+        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=8)
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
 
@@ -402,7 +395,7 @@ def login(session: requests.Session) -> bool:
         for ch in PASSWORD:
             payload.append(("loginCharPass", ch))
 
-        r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
+        r_auth = session.post(LOGIN_URL, data=payload, timeout=8)
         r_auth.encoding = "cp932"
 
         if "ログアウト" in r_auth.text:
@@ -430,8 +423,8 @@ def logout(session: requests.Session):
     try:
         session.post(LOGOUT_URL, data={"displayNo": "pawab2000"}, timeout=5)
         log("=> ログアウト完了（セッション破棄）")
-    except Exception as e:
-        log(f"ログアウト通信エラー: {e}")
+    except Exception:
+        pass
 
 
 def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: str) -> str:
@@ -450,8 +443,8 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         ("displayNoFrm", "pawab2000"),
     ]
 
-    session.post(SEARCH_URL, data=search_payload, timeout=10)
-    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
+    session.post(SEARCH_URL, data=search_payload, timeout=8)
+    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=8)
     r_daily.encoding = "cp932"
 
     soup_daily = BeautifulSoup(r_daily.text, "html.parser")
@@ -490,7 +483,7 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         "User-Agent": "Mozilla/5.0"
     }
 
-    r_apply = session.post(RESERVE_APPLY_URL, data=apply_payload, headers=headers, timeout=12)
+    r_apply = session.post(RESERVE_APPLY_URL, data=apply_payload, headers=headers, timeout=10)
     r_apply.encoding = "cp932"
     current_html = r_apply.text
 
@@ -499,7 +492,7 @@ def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: s
         agree_payload = {tag.get("name"): tag.get("value", "") for tag in soup_agree.find_all("input") if tag.get("name")}
         agree_payload["ruleFg"] = "1"
 
-        r_agree = session.post(RESERVE_AGREEMENT_URL, data=agree_payload, headers=headers, timeout=12)
+        r_agree = session.post(RESERVE_AGREEMENT_URL, data=agree_payload, headers=headers, timeout=10)
         r_agree.encoding = "cp932"
         current_html = r_agree.text
 
@@ -618,7 +611,7 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         "User-Agent": "Mozilla/5.0"
     }
 
-    r_final = session.post(RESERVE_CONFIRM_URL, data=final_payload, headers=headers, timeout=12)
+    r_final = session.post(RESERVE_CONFIRM_URL, data=final_payload, headers=headers, timeout=10)
     r_final.encoding = "cp932"
     final_html = r_final.text
 
@@ -682,7 +675,7 @@ def main():
         return
 
     session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=1)
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=0)
     session.mount("https://", adapter)
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -733,10 +726,12 @@ def main():
         MAX_BOOKINGS = 5
         booked_count = 0
         failed_slot_keys = set()
+        current_slots = initial_slots
 
         for loop_idx in range(1, MAX_BOOKINGS + 1):
-            log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
-            current_slots = scan_specified_districts(session, target_areas, windows, start_ymd, max_ymd, print_log=False)
+            if booked_count > 0:
+                log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
+                current_slots = scan_specified_districts(session, target_areas, windows, start_ymd, max_ymd, print_log=False)
 
             valid_slots = []
             for s in current_slots:
@@ -755,10 +750,10 @@ def main():
             success = execute_single_booking(session, target_slot, area_bcd)
             if success:
                 booked_count += 1
-                time.sleep(0.6)
+                time.sleep(0.4)
             else:
                 failed_slot_keys.add(slot_key)
-                time.sleep(0.5)
+                time.sleep(0.3)
 
         log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
 
