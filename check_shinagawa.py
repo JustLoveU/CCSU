@@ -221,15 +221,6 @@ def send_slack(text: str):
         log(f"【エラー】Slack通信例外: {e}")
 
 
-def summarize_html(html: str) -> str:
-    if not html:
-        return "(空レスポンス)"
-    soup = BeautifulSoup(html, "html.parser")
-    title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
-    return f"title='{title}' / text='{body_text[:120]}'"
-
-
 def get_school_rank(mansion: str) -> int | None:
     clean_name = mansion.strip()
     if not clean_name:
@@ -415,13 +406,8 @@ def scan_specified_districts(
     return detected_slots
 
 
-def login(session: requests.Session) -> tuple[bool, str]:
+def login(session: requests.Session) -> bool:
     log("▶ 品川区システムへ認証ログインを実行します...")
-
-    if not USER_ID or not PASSWORD:
-        msg = "ログイン失敗（IDまたはパスワードが未設定）"
-        log(f"=> {msg}")
-        return False, msg
 
     try:
         r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=8)
@@ -445,18 +431,24 @@ def login(session: requests.Session) -> tuple[bool, str]:
         r_auth.encoding = "cp932"
 
         if "ログアウト" in r_auth.text:
-            msg = "ログイン成功"
-            log(f"=> ★ {msg}")
-            return True, msg
-
-        info = summarize_html(r_auth.text)
-        msg = f"ログイン失敗（{info}）"
-        log(f"=> {msg}")
-        return False, msg
+            log("=> ★ ログイン成功！")
+            return True
+        else:
+            log("=> 【ログイン失敗】認証できませんでした。")
+            send_slack(
+                f"🚨 *【品川区 認証ログイン失敗】*\n"
+                f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"• *理由*: ID/パスワード不一致または認証拒否の可能性があります。"
+            )
+            return False
     except Exception as e:
-        msg = f"ログイン失敗（通信例外: {e}）"
-        log(f"=> {msg}")
-        return False, msg
+        log(f"=> 【ログイン通信エラー】: {e}")
+        send_slack(
+            f"🚨 *【品川区 認証通信エラー】*\n"
+            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"• *詳細*: `{e}`"
+        )
+        return False
 
 
 def logout(session: requests.Session):
@@ -467,6 +459,352 @@ def logout(session: requests.Session):
         pass
 
 
+def get_confirm_page(session: requests.Session, candidate_raw: dict, area_bcd: str) -> str:
+    slot_daystart = candidate_raw.get("_search_daystart") or datetime.now(JST).strftime("%Y-%m-%d")
+
+    search_payload = [
+        ("date", "4"),
+        ("daystart", slot_daystart),
+        ("days", TARGET_DAYS),
+        ("dayofweekClearFlg", "1"),
+        ("timezoneClearFlg", "0"),
+        ("selectAreaBcd", area_bcd),
+        ("selectIcd", ""),
+        ("selectPpsClPpscd", TARGET_PURPOSE),
+        ("displayNo", "pawab2000"),
+        ("displayNoFrm", "pawab2000"),
+    ]
+
+    session.post(SEARCH_URL, data=search_payload, timeout=8)
+    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=8)
+    r_daily.encoding = "cp932"
+
+    soup_daily = BeautifulSoup(r_daily.text, "html.parser")
+    apply_payload = {tag.get("name"): tag.get("value", "") for tag in soup_daily.find_all("input") if tag.get("name")}
+
+    apply_payload.update({
+        "date": "4",
+        "daystart": slot_daystart,
+        "days": TARGET_DAYS,
+        "dayofweekClearFlg": "1",
+        "timezoneClearFlg": "0",
+        "selectAreaBcd": area_bcd,
+        "selectIcd": "",
+        "selectPpsClPpscd": TARGET_PURPOSE,
+        "selectUseYmd": str(candidate_raw.get("useYmd", "")),
+        "selectBldCd": str(candidate_raw.get("bcd", "")),
+        "selectInstCd": str(candidate_raw.get("icd", "")),
+        "selectPpsCd": str(candidate_raw.get("ppsCd", "")),
+        "selectPpsClsCd": str(candidate_raw.get("ppsClsCd", "")),
+        "selectStimeZoneNo": str(candidate_raw.get("tZoneNo", "")),
+        "selectEtimeZoneNo": str(candidate_raw.get("tZoneNo", "")),
+        "selectStime": str(candidate_raw.get("sTime", "")),
+        "selectEtime": str(candidate_raw.get("eTime", "")),
+        "selectApplyNum": APPLY_NUM,
+        "availableTZoneNo": str(candidate_raw.get("tZoneNo", "")),
+        "availableSTime": str(candidate_raw.get("sTime", "")),
+        "availableETime": str(candidate_raw.get("eTime", "")),
+        "displayNo": "prwrf1000",
+        "displayNoFrm": "prwrc1000"
+    })
+
+    headers = {
+        "Referer": DAILY_URL,
+        "Origin": ORIGIN_URL,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "Mozilla/5.0"
+    }
+
+    r_apply = session.post(RESERVE_APPLY_URL, data=apply_payload, headers=headers, timeout=10)
+    r_apply.encoding = "cp932"
+    current_html = r_apply.text
+
+    if "利用規約" in current_html:
+        soup_agree = BeautifulSoup(current_html, "html.parser")
+        agree_payload = {tag.get("name"): tag.get("value", "") for tag in soup_agree.find_all("input") if tag.get("name")}
+        agree_payload["ruleFg"] = "1"
+
+        r_agree = session.post(RESERVE_AGREEMENT_URL, data=agree_payload, headers=headers, timeout=10)
+        r_agree.encoding = "cp932"
+        current_html = r_agree.text
+
+    return current_html
+
+
+def build_final_payload(soup_confirm: BeautifulSoup, target_time_val: str, target_time_text: str) -> dict:
+    form = soup_confirm.find("form")
+    final_payload = {}
+    if not form:
+        return final_payload
+
+    for tag in form.find_all("input"):
+        name = tag.get("name")
+        if not name:
+            continue
+        itype = tag.get("type", "text").lower()
+        if itype in ["checkbox", "radio"]:
+            if tag.has_attr("checked"):
+                final_payload[name] = tag.get("value", "")
+        elif itype not in ["button", "submit", "reset", "image"]:
+            final_payload[name] = tag.get("value", "")
+
+    for sel in form.find_all("select"):
+        name = sel.get("name")
+        if not name:
+            continue
+        options = sel.find_all("option")
+        if not options:
+            continue
+
+        name_lower = name.lower()
+        has_badminton = any("バド" in opt.get_text() for opt in options)
+        if has_badminton or any(k in name_lower for k in ["pps", "purpose"]):
+            bad_opt = next((opt for opt in options if "バド" in opt.get_text() or TARGET_PURPOSE in opt.get("value", "")), None)
+            final_payload[name] = bad_opt.get("value", "") if bad_opt else TARGET_PURPOSE
+            continue
+
+        has_time = any(re.search(r'\d{1,2}[:時]\d{2}', opt.get_text()) for opt in options)
+        if has_time or any(k in name_lower for k in ["stime", "etime", "tzone", "timezone"]):
+            matched_opt = next((opt for opt in options if opt.get("value") == target_time_val or target_time_text in opt.get_text()), None)
+            final_payload[name] = matched_opt.get("value", "") if matched_opt else target_time_val
+            continue
+
+        sel_opt = sel.find("option", selected=True) or options[0]
+        final_payload[name] = sel_opt.get("value", "")
+
+    final_payload.update({
+        "applyNum": APPLY_NUM,
+        "ninzu": APPLY_NUM,
+        "purpose": TARGET_PURPOSE,
+        "displayNo": "prwea1000",
+        "selectRsvDetailNo": "0",
+    })
+    if target_time_val:
+        final_payload["stimeZoneNo"] = str(target_time_val)
+        final_payload["etimeZoneNo"] = str(target_time_val)
+
+    return final_payload
+
+
+def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str) -> bool:
+    mansion = candidate_raw.get("bcdNm", "")
+    facility = candidate_raw.get("icdNm", "")
+    use_date = str(candidate_raw.get("useYmd", ""))
+    date_str = f"{use_date[:4]}-{use_date[4:6]}-{use_date[6:8]}"
+    time_str = f"{candidate_raw.get('sJTime2', '')}〜{candidate_raw.get('eJTime2', '')}"
+    tier_label = "第一梯隊" if candidate_raw.get("_priority_rank") == 0 else f"第二梯隊({candidate_raw.get('_priority_rank')}位)"
+    slot_info = f"{date_str} {time_str} | {mansion} ({facility}) [{tier_label}]"
+
+    log(f"★ 予約手続きを開始: {slot_info}")
+
+    if not AUTO_BOOK:
+        log("【安全確認モード】AUTO_BOOK=False のため予約確定POSTはスキップします。")
+        return False
+
+    confirm_html = get_confirm_page(session, candidate_raw, area_bcd)
+    if "確認" not in confirm_html and "予約" not in confirm_html:
+        log(f"【エラー】『{mansion}』の予約確認画面へ進めませんでした。")
+        send_slack(
+            f"⚠️ *【品川区 予約画面遷移エラー】*\n"
+            f"• *対象*: {slot_info}\n"
+            f"• *理由*: 予約確認画面へ進めませんでした。"
+        )
+        return False
+
+    soup_confirm = BeautifulSoup(confirm_html, "html.parser")
+
+    raw_time_options = []
+    for sel in soup_confirm.find_all("select"):
+        opts = sel.find_all("option")
+        valid_opts = [
+            (opt.get("value", ""), opt.get_text(strip=True))
+            for opt in opts
+            if opt.get("value") and opt.get("value") != "0" and "選択" not in opt.get_text()
+        ]
+        if any(re.search(r'\d{1,2}[:時]\d{2}', t) for v, t in valid_opts):
+            raw_time_options = valid_opts
+            break
+
+    if raw_time_options:
+        sorted_opts = sort_time_options_by_duration(raw_time_options)
+        target_val, target_text, duration_min = sorted_opts[0]
+        log(f"▶ プルダウン選択肢（全{len(sorted_opts)}個）から【最長時間枠】を選択:")
+        log(f"   ★ 選択枠: 『{target_text}』 (利用時間: {duration_min/60:.1f}時間)")
+    else:
+        target_val = str(candidate_raw.get("tZoneNo", ""))
+        target_text = time_str
+
+    final_payload = build_final_payload(soup_confirm, target_val, target_text)
+
+    headers = {
+        "Referer": DAILY_URL,
+        "Origin": ORIGIN_URL,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "Mozilla/5.0"
+    }
+
+    r_final = session.post(RESERVE_CONFIRM_URL, data=final_payload, headers=headers, timeout=10)
+    r_final.encoding = "cp932"
+    final_html = r_final.text
+
+    if "完了" in final_html or "受付番号" in final_html or "予約番号" in final_html:
+        rsv_no_match = re.search(r'(?:予約番号|受付番号)[：:\s]*([A-Za-z0-9\-]+)', final_html)
+        rsv_no = rsv_no_match.group(1) if rsv_no_match else "画面参照"
+
+        log(f"★★★ 【予約完了】 {mansion} / 枠: {target_text} / 予約番号: {rsv_no} ★★★")
+
+        slack_msg = (
+            f"🎉 *【品川区 予約完了】*\n"
+            f"• *施設*: {mansion} ({facility}) [{tier_label}]\n"
+            f"• *日時*: {date_str} {target_text}\n"
+            f"• *人数*: {APPLY_NUM}人 (バドミントン)\n"
+            f"• *予約番号*: `{rsv_no}`\n"
+            f"• *確定時刻*: {datetime.now(JST).strftime('%H:%M:%S')}"
+        )
+        send_slack(slack_msg)
+        return True
+    else:
+        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした。")
+        send_slack(
+            f"⚠️ *【品川区 予約確定未確認】*\n"
+            f"• *対象*: {date_str} {target_text} | {mansion} ({facility}) [{tier_label}]\n"
+            f"• *理由*: 完了画面キーワードが確認できませんでした。"
+        )
+        return False
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument
+    parser.add_argument("--area", default="", help="巡回地区（大崎 または 荏原）。未指定時は両地区を巡回")
+    return parser.parse_known_args()[0]
+
+
+def main():
+    if not BASE_URL or (not TIER1_SCHOOLS and not TIER2_SCHOOLS):
+        log("【エラー】必須環境変数（SHINAGAWA_BASE_URL / 対象校リスト）が未設定です。")
+        send_slack("🚨 *【品川区 設定エラー】*\n必須環境変数（`SHINAGAWA_BASE_URL` または対象校リスト）が未設定です。")
+        sys.exit(1)
+
+    args = parse_args()
+
+    if args.area and args.area in ALL_AREA_MAP:
+        target_areas = {args.area: ALL_AREA_MAP[args.area]}
+    else:
+        target_areas = ALL_AREA_MAP
+
+    windows, start_ymd, max_ymd, is_next_month_open = get_search_windows()
+    start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
+    max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
+    mode_label = "翌月末まで公開中 (20日10:00以降)" if is_next_month_open else "当月末まで (20日10:00前)"
+
+    log("=== 品川区学校施設 高速巡回ボット 起動（全曜日対応・土日祝水金木火月優先） ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} 【{mode_label} / {len(windows)}区間】 / 平日: 18:00以降")
+    log(f"巡回地区: {', '.join(target_areas.keys())} / 第一梯隊: {len(TIER1_SCHOOLS)}校 / 第二梯隊: {len(TIER2_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+
+    if not USER_ID or not PASSWORD:
+        log("【エラー】認証情報（SHINAGAWA_USER_ID / SHINAGAWA_PASSWORD）が未設定です。")
+        send_slack("🚨 *【品川区 認証設定エラー】*\nログイン用認証情報（`SHINAGAWA_USER_ID` / `SHINAGAWA_PASSWORD`）が未設定のため予約を実行できません。")
+        return
+
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=0)
+    session.mount("https://", adapter)
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": INDEX_URL,
+        "Origin": ORIGIN_URL,
+    })
+
+    logged_in = False
+
+    try:
+        session.get(INDEX_URL, timeout=8)
+
+        initial_slots = scan_specified_districts(session, target_areas, windows, start_ymd, max_ymd, print_log=True)
+
+        if not initial_slots:
+            log("=> 対象期間内の空き枠はありませんでした。ログインせずに終了します。")
+            return
+
+        candidate_lines = []
+        log("=" * 60)
+        log(f"【検知候補リスト（優先順位順: 全 {len(initial_slots)} 件）】")
+        for rank, s in enumerate(initial_slots, 1):
+            use_d = str(s.get('useYmd', ''))
+            d_str = f"{use_d[:4]}-{use_d[4:6]}-{use_d[6:8]}"
+            t_str = f"{s.get('sJTime2', '')}〜{s.get('eJTime2', '')}"
+            fac = s.get('bcdNm', '')
+            rm = s.get('icdNm', '')
+            tier_tag = "第一梯隊" if s.get("_priority_rank") == 0 else f"第二梯隊({s.get('_priority_rank')}位)"
+            info_line = f"[{rank}位/{tier_tag}] {d_str} {t_str} | {fac} ({rm})"
+            log(f"  {info_line}")
+            candidate_lines.append(f"• {info_line}")
+        log("=" * 60)
+
+        if is_maintenance_time():
+            log("【夜間メンテナンス時間帯 (JST 00:00〜05:00)】ログインせずSlack速報のみ送信して終了します。")
+            slack_msg = (
+                f"⚡ *【品川区 空き枠検知（夜間メンテ中）】*\n"
+                f"05:01の定期便で自動予約を試みます。\n\n"
+                + "\n".join(candidate_lines)
+            )
+            send_slack(slack_msg)
+            return
+
+        if not login(session):
+            return
+        logged_in = True
+
+        MAX_BOOKINGS = 5
+        booked_count = 0
+        failed_slot_keys = set()
+        current_slots = initial_slots
+
+        for loop_idx in range(1, MAX_BOOKINGS + 1):
+            if booked_count > 0:
+                log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
+                current_slots = scan_specified_districts(session, target_areas, windows, start_ymd, max_ymd, print_log=False)
+
+            valid_slots = []
+            for s in current_slots:
+                key = (str(s.get("useYmd")), str(s.get("bcd")), str(s.get("icd")), str(s.get("sTime")))
+                if key not in failed_slot_keys:
+                    valid_slots.append(s)
+
+            if not valid_slots:
+                log("=> 対象枠がすべて完了したためループを終了します。")
+                break
+
+            target_slot = valid_slots[0]
+            slot_key = (str(target_slot.get("useYmd")), str(target_slot.get("bcd")), str(target_slot.get("icd")), str(target_slot.get("sTime")))
+            area_bcd = target_slot["_area_bcd"]
+
+            success = execute_single_booking(session, target_slot, area_bcd)
+            if success:
+                booked_count += 1
+                time.sleep(0.4)
+            else:
+                failed_slot_keys.add(slot_key)
+                time.sleep(0.3)
+
+        log(f"\n=== 予約処理完了: 合計 {booked_count} 件確定 ===")
+
+    except Exception as e:
+        tb_short = "".join(traceback.format_exc().splitlines()[-4:])
+        log(f"【致命的エラー】予期せぬ例外が発生しました: {e}")
+        send_slack(
+            f"🚨 *【品川区 予期せぬエラー発生】*\n"
+            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"• *例外*: `{type(e).__name__}: {e}`\n"
+            f"• *トレース*: ```{tb_short}```"
+        )
+        raise
+
+    finally:
+        if logged_in:
+            logout(session)
+        log("=== 巡回処理 終了 ===")
+
+
+if __name__ == "__main__":
+    main()
