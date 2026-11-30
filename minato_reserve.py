@@ -121,36 +121,6 @@ def is_japanese_holiday(d: date) -> bool:
     return False
 
 
-def is_allowed_by_time_and_day(slot: dict) -> bool:
-    """
-    平日の予約前提条件: 18:00 以降の枠のみ
-    ※土日祝は時間帯制限なし
-    """
-    use_ymd = str(slot.get("useYmd", "")).strip()
-    if len(use_ymd) != 8 or not use_ymd.isdigit():
-        return False
-    d = date(int(use_ymd[:4]), int(use_ymd[4:6]), int(use_ymd[6:8]))
-    wd = d.weekday()  # 月=0 .. 金=4, 土=5, 日=6
-    if wd in (5, 6) or is_japanese_holiday(d):
-        return True
-
-    # 平日: 開始時刻が 18:00 以降か判定
-    s_time = str(slot.get("sTime", "")).strip()
-    digits = "".join(ch for ch in s_time if ch.isdigit())
-    if len(digits) >= 3:
-        hhmm = int(digits[:4].ljust(4, "0"))
-        #if hhmm >= 1800:
-        return True
-
-    s_jtime = str(slot.get("sJTime2", "")).strip()
-    if ":" in s_jtime:
-        hour_part = s_jtime.split(":", 1)[0].strip()
-        if hour_part.isdigit() and int(hour_part) >= 18:
-            return True
-
-    return False
-
-
 def get_weekday_priority(ymd_str: str) -> int:
     """
     曜日優先順位:
@@ -227,6 +197,17 @@ def send_slack(text: str):
             log(f"【エラー】Slack送信失敗 (HTTP {res.status_code}): {res.text}")
     except Exception as e:
         log(f"【エラー】Slack通信例外: {e}")
+
+
+def summarize_html(html: str) -> str:
+    """HTMLからタイトルや主要メッセージの抜粋を取得"""
+    if not html:
+        return "(空レスポンス)"
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    snippet = body_text[:180]
+    return f"title='{title}' / text='{snippet}'"
 
 
 def is_target_school(name: str) -> bool:
@@ -382,10 +363,6 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
                 if not is_target_school(mansion):
                     continue
 
-                # 平日18:00以降の条件チェック（土日祝は制限なし）
-                if not is_allowed_by_time_and_day(slot):
-                    continue
-
                 slot_key = (use_ymd, str(slot.get("bcd", "")), str(slot.get("icd", "")), str(slot.get("sTime", "")))
                 if slot_key in seen_slot_keys:
                     continue
@@ -432,7 +409,6 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
     log(f"▶ [{account_label}] 認証ログインを実行します...")
 
     try:
-        # 既存セッション状態による競合を防ぐため、ログイン前にセッションをリセット
         session.cookies.clear()
         session.get(INDEX_URL, timeout=8)
 
@@ -460,7 +436,6 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
             log(f"=> ★ [{account_label}] ログイン成功！")
             return True
 
-        # お知らせ画面等を経由している場合を考慮しトップ画面で再確認
         r_top = session.get(INDEX_URL, timeout=8)
         r_top.encoding = "cp932"
         if is_authenticated_html(r_top.text):
@@ -615,7 +590,7 @@ def build_final_payload(soup_confirm: BeautifulSoup, target_time_val: str, targe
     return final_payload
 
 
-def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str, account_label: str) -> bool:
+def execute_single_booking(session: requests.Session, candidate_raw: dict, area_bcd: str, account_label: str, idx_tag: int) -> bool:
     mansion = candidate_raw.get("bcdNm", "")
     facility = candidate_raw.get("icdNm", "")
     use_date = str(candidate_raw.get("useYmd", ""))
@@ -630,13 +605,16 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         return False
 
     confirm_html = get_confirm_page(session, candidate_raw, area_bcd)
+    (OUTPUT_DIR / f"confirm_{idx_tag}.html").write_text(confirm_html, encoding="utf-8", errors="replace")
+
     if "確認" not in confirm_html and "予約" not in confirm_html:
-        log(f"【エラー】『{mansion}』の予約確認画面へ進めませんでした。")
+        info = summarize_html(confirm_html)
+        log(f"【エラー】『{mansion}』の予約確認画面へ進めませんでした ({info})。")
         send_slack(
             f"⚠️ *【港区 予約画面遷移エラー】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *対象*: {slot_info}\n"
-            f"• *理由*: 予約確認画面へ進めませんでした。"
+            f"• *画面情報*: `{info}`"
         )
         return False
 
@@ -675,6 +653,7 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
     r_final = session.post(RESERVE_CONFIRM_URL, data=final_payload, headers=headers, timeout=10)
     r_final.encoding = "cp932"
     final_html = r_final.text
+    (OUTPUT_DIR / f"final_{idx_tag}.html").write_text(final_html, encoding="utf-8", errors="replace")
 
     if "完了" in final_html or "受付番号" in final_html or "予約番号" in final_html:
         rsv_no_match = re.search(r'(?:予約番号|受付番号)[：:\s]*([A-Za-z0-9\-]+)', final_html)
@@ -694,12 +673,13 @@ def execute_single_booking(session: requests.Session, candidate_raw: dict, area_
         send_slack(slack_msg)
         return True
     else:
-        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした。")
+        info = summarize_html(final_html)
+        log(f"【警告】『{mansion}』の完了画面キーワードが確認できませんでした ({info})。")
         send_slack(
             f"⚠️ *【港区 予約確定未確認】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *対象*: {date_str} {target_text} | {mansion} ({facility})\n"
-            f"• *理由*: 完了画面キーワードが確認できませんでした。"
+            f"• *画面情報*: `{info}`"
         )
         return False
 
@@ -724,8 +704,8 @@ def main():
     start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
     max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
 
-    log("=== 港区学校施設 高速巡回ボット 起動（平日18時以降・2アカウント分散版） ===")
-    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 平日: 18:00以降 / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+    log("=== 港区学校施設 高速巡回ボット 起動（全曜日対応・2アカウント分散版） ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 曜日制限: なし / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
 
     if not windows:
         return
@@ -793,13 +773,13 @@ def main():
 
         MAX_BOOKINGS = 5
         booked_count = 0
+        attempted_count = 0
         active_acc_idx: int | None = None
         failed_acc_indices: set[int] = set()
         failed_slot_keys: set[tuple] = set()
         current_slots = initial_slots
 
         for loop_idx in range(1, MAX_BOOKINGS + 1):
-            # 1件以上予約確定した後のみ最新状況を再巡回（初回は initial_slots を再利用して高速化）
             if booked_count > 0:
                 log(f"\n--- [予約ラウンド {loop_idx}/{MAX_BOOKINGS}] 再巡回中... ---")
                 current_slots = scan_all_districts(session, windows, start_ymd, max_ymd, print_log=False)
@@ -814,7 +794,9 @@ def main():
                 log("=> 対象枠がすべて完了したためループを終了します。")
                 break
 
-            desired_acc_idx = first_idx if booked_count < first_half_count else second_idx
+            # 確定数または試行数が前半枠数を超えたら後半アカウントへ切替
+            progress_idx = max(booked_count, attempted_count)
+            desired_acc_idx = first_idx if progress_idx < first_half_count else second_idx
             if desired_acc_idx in failed_acc_indices:
                 other_idx = 1 - desired_acc_idx
                 if len(accounts) >= 2 and other_idx not in failed_acc_indices:
@@ -841,7 +823,8 @@ def main():
             slot_key = (str(target_slot.get("useYmd")), str(target_slot.get("bcd")), str(target_slot.get("icd")), str(target_slot.get("sTime")))
             area_bcd = target_slot["_area_bcd"]
 
-            success = execute_single_booking(session, target_slot, area_bcd, acc_label)
+            attempted_count += 1
+            success = execute_single_booking(session, target_slot, area_bcd, acc_label, loop_idx)
             if success:
                 booked_count += 1
                 time.sleep(0.4)
