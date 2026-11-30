@@ -5,6 +5,7 @@ import os
 import re
 import argparse
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
@@ -13,6 +14,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 JST = timezone(timedelta(hours=9))
+OUTPUT_DIR = Path("output")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def clean_env(key: str, default: str = "") -> str:
@@ -39,7 +42,10 @@ SLACK_WEBHOOK_URL = extract_clean_url(
 
 def log(msg: str):
     ts = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] {msg}")
+    line = f"[{ts}] {msg}"
+    print(line)
+    with open(OUTPUT_DIR / "execution.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
 
 
 def send_slack(text: str):
@@ -101,56 +107,113 @@ def test_login_playwright() -> bool:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        log("× playwright がインストールされていません（`pip install playwright && playwright install chromium`）。")
+        log("× playwright がインストールされていません。")
         return False
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
+            viewport={"width": 1280, "height": 800},
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/124.0.0.0 Safari/537.36"
-            )
+            ),
         )
         page = context.new_page()
         page.set_default_timeout(15000)
 
         try:
+            log(f"トップ画面へアクセス: {INDEX_URL}")
             page.goto(INDEX_URL, wait_until="domcontentloaded")
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(1200)
+            log(f"初期URL={page.url} / タイトル={page.title()}")
 
-            login_trigger = page.locator(
-                "a, button, input[type='button'], input[type='submit']"
-            ).filter(has_text=re.compile(r"ログイン")).first
-            if login_trigger.count() > 0:
-                login_trigger.click()
-                page.wait_for_load_state("domcontentloaded")
-                page.wait_for_timeout(1000)
+            # すでに userId 入力欄がなければ、ログイン画面へ遷移する要素を探す
+            if page.locator("input[name='userId']").count() == 0:
+                login_candidates = page.locator(
+                    "a, button, input[type='button'], input[type='submit']"
+                ).filter(has_text=re.compile(r"ログイン"))
+                count = login_candidates.count()
+                log(f"ログイン遷移候補数: {count}")
+                for i in range(count):
+                    el = login_candidates.nth(i)
+                    if el.is_visible():
+                        txt = re.sub(r"\s+", " ", (el.inner_text() or el.get_attribute("value") or "")).strip()
+                        log(f"ログイン遷移要素をクリック: index={i}, text={txt!r}")
+                        el.click()
+                        page.wait_for_load_state("domcontentloaded")
+                        page.wait_for_timeout(1200)
+                        break
 
-            id_input = page.locator(
-                "input[name='userId'], input[id*='userId'], input[type='text']"
-            ).first
-            pw_input = page.locator("input[name='password'], input[type='password']").first
+            log(f"ログイン画面URL={page.url} / タイトル={page.title()}")
 
-            id_input.fill(USER_ID)
-            pw_input.fill(PASSWORD)
+            # フォーム要素をログ出力（デバッグ用）
+            inputs_info = page.evaluate(
+                """() => Array.from(document.querySelectorAll('input')).map(el => ({
+                    name: el.name || '',
+                    id: el.id || '',
+                    type: el.type || '',
+                    visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+                }))"""
+            )
+            log(f"検出されたinput一覧: {inputs_info}")
 
-            # reCAPTCHA等のトークン生成完了を待機
-            page.wait_for_timeout(1500)
+            page.screenshot(path=str(OUTPUT_DIR / "pw_before_login.png"), full_page=True)
 
-            submit_btn = page.locator(
-                "button:has-text('ログイン'), input[type='submit'][value*='ログイン'], "
-                "input[type='button'][value*='ログイン'], a:has-text('ログイン')"
-            ).first
-            submit_btn.click()
+            id_locator = page.locator("input[name='userId'], input[id*='userId']").first
+            pw_locator = page.locator("input[name='password'], input[type='password']").first
 
-            page.wait_for_load_state("domcontentloaded")
+            if id_locator.count() == 0 or pw_locator.count() == 0:
+                log("× IDまたはパスワードの入力欄が見つかりません。")
+                (OUTPUT_DIR / "pw_no_form.html").write_text(page.content(), encoding="utf-8")
+                return False
+
+            id_locator.fill(USER_ID)
+            pw_locator.fill(PASSWORD)
+
+            # reCAPTCHA等のトークン生成や入力イベント反映を待機
+            page.wait_for_timeout(2000)
+
+            # ログイン確定ボタンを探してクリック
+            clicked = False
+            btn_selectors = [
+                "button:has-text('ログイン')",
+                "input[type='submit'][value*='ログイン']",
+                "input[type='button'][value*='ログイン']",
+                "a:has-text('ログイン')",
+                "[onclick*='Login'], [onclick*='login']",
+            ]
+            for sel in btn_selectors:
+                loc = page.locator(sel)
+                for i in range(loc.count()):
+                    cand = loc.nth(i)
+                    if cand.is_visible():
+                        label = re.sub(r"\s+", " ", (cand.inner_text() or cand.get_attribute("value") or "")).strip()
+                        log(f"送信ボタンをクリック: selector={sel}, label={label!r}")
+                        cand.click()
+                        clicked = True
+                        break
+                if clicked:
+                    break
+
+            if not clicked:
+                log("× ログイン送信ボタンが見つかりませんでした。Enterキー送信を試行します。")
+                pw_locator.press("Enter")
+
+            try:
+                page.wait_for_load_state("networkidle", timeout=8000)
+            except Exception:
+                pass
             page.wait_for_timeout(1500)
 
             title = page.title()
-            body_text = page.locator("body").inner_text()
-            log(f"応答タイトル: {title}")
+            body_text = re.sub(r"\s+", " ", page.locator("body").inner_text()).strip()
+            log(f"送信後URL={page.url} / タイトル={title}")
+            log(f"画面テキスト抜粋: {body_text[:250]}")
+
+            page.screenshot(path=str(OUTPUT_DIR / "pw_after_login.png"), full_page=True)
+            (OUTPUT_DIR / "pw_after_login.html").write_text(page.content(), encoding="utf-8")
 
             if "ログアウト" in body_text:
                 log("★ [playwright方式] ログイン成功！")
@@ -158,6 +221,7 @@ def test_login_playwright() -> bool:
 
             log("× [playwright方式] ログイン失敗（『ログアウト』表示なし）。")
             return False
+
         finally:
             browser.close()
 
@@ -167,7 +231,7 @@ def main():
     parser.add_argument(
         "--mode",
         choices=["requests", "playwright"],
-        default=(clean_env("LOGIN_MODE").lower() or "requests"),
+        default=(clean_env("LOGIN_MODE").lower() or "playwright"),
     )
     args = parser.parse_known_args()[0]
 
@@ -175,10 +239,7 @@ def main():
         log("【エラー】MINATO_BASE_URL / RSV_USER_ID / RSV_PASSWORD が不足しています。")
         return
 
-    if args.mode == "playwright":
-        ok = test_login_playwright()
-    else:
-        ok = test_login_requests()
+    ok = test_login_playwright() if args.mode == "playwright" else test_login_requests()
 
     send_slack(
         f"{'✅' if ok else '⚠️'} *【港区 ログインテスト ({args.mode})】*\n"
