@@ -1,127 +1,332 @@
-import argparse
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 import os
 import sys
+import re
+import json
+import time
+import calendar
 import traceback
-from datetime import datetime
+import urllib.parse
+from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+import requests
+from requests.adapters import HTTPAdapter
+from dotenv import load_dotenv
+
+try:
+    import jpholiday
+except ImportError:
+    jpholiday = None
+
+load_dotenv()
+
+
+def clean_env(key: str, default: str = "") -> str:
+    return os.getenv(key, default).strip().strip('"').strip("'").strip()
+
+
+def extract_clean_url(raw_val: str) -> str:
+    val = raw_val.strip().strip('"').strip("'").strip()
+    m = re.search(r'https?://[^\s\]\)\>"\']+', val)
+    return m.group(0).rstrip("/") if m else val.rstrip("/")
+
+
+def parse_csv_env(key: str) -> list[str]:
+    val = clean_env(key)
+    return [x.strip().strip('"').strip("'").strip() for x in val.split(",") if x.strip().strip('"').strip("'").strip()]
+
+
+BASE_URL = extract_clean_url(clean_env("MINATO_BASE_URL"))
+parsed_base = urllib.parse.urlparse(BASE_URL)
+ORIGIN_URL = f"{parsed_base.scheme}://{parsed_base.netloc}" if BASE_URL else ""
+
+INDEX_URL = f"{BASE_URL}/index.jsp"
+SEARCH_URL = f"{BASE_URL}/rsvWOpeInstSrchVacantAction.do"
+DAILY_URL = f"{BASE_URL}/rsvWOpeUnreservedDailyAction.do"
+AJAX_URL = f"{BASE_URL}/rsvWOpeUnreservedSearchAjaxAction.do"
+
+SLACK_WEBHOOK_URL = extract_clean_url(
+    clean_env("SLACK_WEBHOOK_URL") or clean_env("TLSLACK_WEBHOOK_URL")
+)
+
+ALL_SCHOOLS = set(parse_csv_env("MINATO_ALL_SCHOOLS"))
+EXCLUDE_SCHOOLS = set(parse_csv_env("MINATO_EXCLUDE_SCHOOLS"))
+PRIORITY_ORDER = parse_csv_env("MINATO_PRIORITY_SCHOOLS")
+
+START_OFFSET_DAYS = 3
+TARGET_DAYS = "31"
+TARGET_PURPOSE = "2010_2010040"
+
+AREA_MAP = {
+    "麻布": "1000_0",
+    "赤坂": "2000_0",
+    "高輪": "3000_0",
+    "芝浦港南": "4000_0",
+    "芝": "5000_0",
+}
 
 OUTPUT_DIR = Path("output")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-BASE_URL = os.environ.get("MINATO_BASE_URL") or "https://web101.rsv.ws-scs.jp/web/index.jsp"
-LOGIN_URL = "https://web101.rsv.ws-scs.jp/web/rsvWTransUserLoginAction.do"
-
-USER_ID = os.environ.get("RSV_USER_ID")
-PASSWORD = os.environ.get("RSV_PASSWORD")
+JST = timezone(timedelta(hours=9))
 
 
-def save_debug_artifacts(page, prefix: str):
-    """現在の画面のスクリーンショットとHTMLソースを output/ に保存する"""
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    png_path = OUTPUT_DIR / f"{prefix}_{timestamp}.png"
-    html_path = OUTPUT_DIR / f"{prefix}_{timestamp}.html"
+def is_japanese_holiday(d: date) -> bool:
+    if jpholiday is not None:
+        return bool(jpholiday.is_holiday(d))
+    return False
+
+
+def get_weekday_priority(ymd_str: str) -> int:
+    if len(ymd_str) != 8 or not ymd_str.isdigit():
+        return 99
+    d = date(int(ymd_str[:4]), int(ymd_str[4:6]), int(ymd_str[6:8]))
+    wd = d.weekday()
+    if wd == 5:
+        return 0
+    if wd == 6:
+        return 1
+    if is_japanese_holiday(d):
+        return 2
+    return {2: 3, 4: 4, 3: 5, 1: 6, 0: 7}.get(wd, 99)
+
+
+def get_search_windows() -> tuple[list[tuple[str, str]], str, str]:
+    now_jst = datetime.now(JST)
+    start_dt = now_jst.date() + timedelta(days=START_OFFSET_DAYS)
+
+    if now_jst.month == 12:
+        next_year, next_month = now_jst.year + 1, 1
+    else:
+        next_year, next_month = now_jst.year, now_jst.month + 1
+    last_day = calendar.monthrange(next_year, next_month)[1]
+    max_dt = datetime(next_year, next_month, last_day).date()
+
+    start_ymd = start_dt.strftime("%Y%m%d")
+    max_ymd = max_dt.strftime("%Y%m%d")
+    if start_dt > max_dt:
+        return [], start_ymd, max_ymd
+
+    windows = []
+    w1_start = start_dt
+    w1_end = w1_start + timedelta(days=30)
+    windows.append((w1_start.strftime("%Y-%m-%d"), TARGET_DAYS))
+    if w1_end < max_dt:
+        windows.append(((w1_end + timedelta(days=1)).strftime("%Y-%m-%d"), TARGET_DAYS))
+    return windows, start_ymd, max_ymd
+
+
+def log(msg: str):
+    timestamp = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S")
+    formatted = f"[{timestamp}] {msg}"
+    print(formatted)
+    with open(OUTPUT_DIR / "execution.log", "a", encoding="utf-8") as f:
+        f.write(formatted + "\n")
+
+
+def send_slack(text: str):
+    if not SLACK_WEBHOOK_URL:
+        log("【警告】SLACK_WEBHOOK_URL が未設定のため通知をスキップします。")
+        return
     try:
-        page.screenshot(path=str(png_path), full_page=True)
-        html_path.write_text(page.content(), encoding="utf-8")
-        print(f"[DEBUG] 保存完了: {png_path}, {html_path}")
+        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=10)
+        if res.status_code == 200:
+            log("=> ★ Slack通知を送信しました！")
+        else:
+            log(f"【エラー】Slack送信失敗 (HTTP {res.status_code}): {res.text}")
     except Exception as e:
-        print(f"[DEBUG] デバッグ情報の保存に失敗しました: {e}")
+        log(f"【エラー】Slack通信例外: {e}")
 
 
-def run_playwright():
-    if not USER_ID or not PASSWORD:
-        print("[ERROR] 環境変数 RSV_USER_ID または RSV_PASSWORD が設定されていません。")
-        sys.exit(1)
+def is_target_school(name: str) -> bool:
+    clean_name = name.strip()
+    if not clean_name:
+        return False
+    for ex in EXCLUDE_SCHOOLS:
+        if clean_name == ex or ex in clean_name:
+            return False
+    for school in ALL_SCHOOLS:
+        if clean_name == school or school in clean_name:
+            return True
+    return False
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            locale="ja-JP",
-            timezone_id="Asia/Tokyo",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/128.0.0.0 Safari/537.36"
-            ),
-        )
-        page = context.new_page()
 
+def get_school_priority(slot: dict) -> tuple:
+    mansion = slot.get("bcdNm", "").strip()
+    priority_score = 999
+    for idx, p_name in enumerate(PRIORITY_ORDER):
+        if mansion == p_name:
+            priority_score = idx
+            break
+    if priority_score == 999:
+        for idx, p_name in sorted(enumerate(PRIORITY_ORDER), key=lambda x: -len(x[1])):
+            if p_name in mansion:
+                priority_score = idx
+                break
+    use_date = str(slot.get("useYmd", "99999999"))
+    return (priority_score, get_weekday_priority(use_date), use_date, str(slot.get("sTime", "9999")))
+
+
+def extract_form_data(html: str) -> dict | None:
+    m = re.search(r'var formData = (\{.*?\});', html, re.S)
+    if not m:
+        return None
+    return json.loads(m.group(1))
+
+
+def fetch_all_slots_paged(session: requests.Session, form_data: dict, limit_max: int = 100) -> list[dict]:
+    results = []
+    seen_keys = set()
+    offset = 0
+    headers = {
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": DAILY_URL,
+        "Origin": ORIGIN_URL,
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    }
+    while True:
+        form_data["offset"] = offset
+        encoded = urllib.parse.urlencode(form_data, doseq=True)
+        r_ajax = session.post(AJAX_URL, data=encoded, headers=headers, timeout=10)
+        r_ajax.encoding = "cp932"
         try:
-            # 1. トップページ(index.jsp)からログイン画面へ遷移（最初から確実なルートを通る）
-            print(f"[INFO] トップページへアクセス中: {BASE_URL}")
-            page.goto(BASE_URL, wait_until="networkidle", timeout=30000)
+            data = r_ajax.json()
+        except Exception:
+            break
+        rows = data.get("results", [])
+        if not rows:
+            break
+        for item in rows:
+            unique_key = (
+                str(item.get("useYmd", "")),
+                str(item.get("bcd", "")),
+                str(item.get("icd", "")),
+                str(item.get("sTime", "")),
+            )
+            if unique_key not in seen_keys:
+                seen_keys.add(unique_key)
+                results.append(item)
+        next_offset = data.get("next")
+        if not next_offset or int(next_offset) <= offset or int(next_offset) >= limit_max:
+            break
+        offset = int(next_offset)
+    return results
 
-            if page.locator("#userId").count() == 0:
-                print("[INFO] ログイン画面へ遷移中...")
-                page.locator('a:has-text("ログイン"), button:has-text("ログイン")').first.click()
-                page.wait_for_load_state("networkidle")
 
-            # 2. IDとパスワードの入力（前後の空白・改行を念のため除去）
-            print("[INFO] 利用者番号とパスワードを入力中...")
-            page.locator("#userId").fill(USER_ID.strip())
-            page.locator("#password").fill(PASSWORD.strip())
+def search_district_slots(session: requests.Session, area_bcd: str, daystart: str, days: str) -> list[dict]:
+    search_payload = [
+        ("date", "5"),
+        ("daystart", daystart),
+        ("days", days),
+        ("dayofweekClearFlg", "1"),
+        ("timezoneClearFlg", "0"),
+        ("selectAreaBcd", area_bcd),
+        ("selectIcd", ""),
+        ("selectPpsClPpscd", TARGET_PURPOSE),
+        ("displayNo", "pawab2000"),
+        ("displayNoFrm", "pawab2000"),
+        ("timezone", "9"),
+    ]
+    session.post(SEARCH_URL, data=search_payload, timeout=10)
+    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
+    r_daily.encoding = "cp932"
+    form_data = extract_form_data(r_daily.text)
+    if not form_data:
+        return []
+    return fetch_all_slots_paged(session, form_data)
 
-            # 3. 同意チェックボックスにチェックを入れる
-            checkboxes = page.locator('input[type="checkbox"]')
-            count = checkboxes.count()
-            print(f"[INFO] 画面内のチェックボックス検出数: {count}")
-            for i in range(count):
-                cb = checkboxes.nth(i)
-                if cb.is_visible() and not cb.is_checked():
-                    print(f"[INFO] チェックボックス ({i}) にチェックを入れます...")
-                    # ラベル等に隠れている場合も考慮し force=True で確実にチェック
-                    cb.check(force=True)
 
-            # 送信直前の状態を保存（チェックが入ったか確認用）
-            save_debug_artifacts(page, "01_before_login")
-
-            # 4. ログインボタン（#btn-go）のクリック
-            print("[INFO] ログインボタンをクリック中...")
-            with page.expect_navigation(wait_until="networkidle", timeout=30000):
-                page.locator("#btn-go").click()
-
-            # 5. ログイン後の状態確認
-            save_debug_artifacts(page, "02_after_login")
-            print(f"[INFO] 遷移後のURL: {page.url}")
-            print(f"[INFO] ページタイトル: {page.title()}")
-
-            body_text = page.locator("body").inner_text()
-            if "ログアウト" in body_text or "マイページ" in body_text or "予約申込" in body_text:
-                print("[SUCCESS] ログインに成功しました！")
-            elif "エラー" in body_text or "正しくありません" in body_text or page.locator("#userId").count() > 0:
-                print("[ERROR] ログインに失敗しました。output/ のスクリーンショットを確認してください。")
-                sys.exit(1)
-            else:
-                print("[WARN] ログイン後の画面判定が不明確です。output/ のスクリーンショットを確認してください。")
-
-        except PlaywrightTimeoutError as e:
-            print(f"[ERROR] タイムアウトが発生しました: {e}")
-            save_debug_artifacts(page, "99_timeout_error")
-            sys.exit(1)
-        except Exception as e:
-            print(f"[ERROR] 予期せぬエラーが発生しました: {e}")
-            traceback.print_exc()
-            save_debug_artifacts(page, "99_unexpected_error")
-            sys.exit(1)
-        finally:
-            browser.close()
+def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]], start_ymd: str, max_ymd: str) -> list[dict]:
+    detected_slots = []
+    seen_slot_keys = set()
+    for area_name, area_bcd in AREA_MAP.items():
+        t0 = time.time()
+        total_scanned = 0
+        area_target_slots = []
+        for daystart, days in windows:
+            all_slots = search_district_slots(session, area_bcd, daystart, days)
+            total_scanned += len(all_slots)
+            for slot in all_slots:
+                use_ymd = str(slot.get("useYmd", ""))
+                if not use_ymd or use_ymd < start_ymd or use_ymd > max_ymd:
+                    continue
+                if not is_target_school(slot.get("bcdNm", "")):
+                    continue
+                slot_key = (use_ymd, str(slot.get("bcd", "")), str(slot.get("icd", "")), str(slot.get("sTime", "")))
+                if slot_key in seen_slot_keys:
+                    continue
+                seen_slot_keys.add(slot_key)
+                area_target_slots.append(slot)
+        elapsed = (time.time() - t0) * 1000
+        if area_target_slots:
+            log(f"[{area_name}地区] ★ 対象枠を {len(area_target_slots)} 件検出！ ({elapsed:.1f}ms)")
+        else:
+            log(f"[{area_name}地区] 対象枠なし (全{total_scanned}件走査 / {elapsed:.1f}ms)")
+        detected_slots.extend(area_target_slots)
+    detected_slots.sort(key=get_school_priority)
+    return detected_slots
 
 
 def main():
-    parser = argparse.ArgumentParser(description="港区施設予約システム 自動化スクリプト")
-    parser.add_argument(
-        "--mode",
-        type=str,
-        default="playwright",
-        choices=["playwright"],
-        help="実行モード",
-    )
-    args = parser.parse_args()
+    if not BASE_URL or not ALL_SCHOOLS:
+        log("【エラー】必須環境変数（MINATO_BASE_URL / MINATO_ALL_SCHOOLS）が未設定です。")
+        send_slack("🚨 *【港区 設定エラー】*\n必須環境変数（`MINATO_BASE_URL` または `MINATO_ALL_SCHOOLS`）が未設定です。")
+        sys.exit(1)
 
-    if args.mode == "playwright":
-        run_playwright()
+    windows, start_ymd, max_ymd = get_search_windows()
+    start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
+    max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
+
+    log("=== 港区学校施設 空き枠巡回通知ボット 起動 ===")
+    log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+
+    if not windows:
+        return
+
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=1)
+    session.mount("https://", adapter)
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": INDEX_URL,
+        "Origin": ORIGIN_URL,
+    })
+
+    try:
+        session.get(INDEX_URL, timeout=8)
+        slots = scan_all_districts(session, windows, start_ymd, max_ymd)
+        if not slots:
+            log("=> 全地区で対象枠はありませんでした。")
+            return
+
+        lines = []
+        for rank, s in enumerate(slots, 1):
+            use_d = str(s.get("useYmd", ""))
+            d_str = f"{use_d[:4]}-{use_d[4:6]}-{use_d[6:8]}"
+            t_str = f"{s.get('sJTime2', '')}〜{s.get('eJTime2', '')}"
+            fac = s.get("bcdNm", "")
+            rm = s.get("icdNm", "")
+            line = f"[{rank}位] {d_str} {t_str} | {fac} ({rm})"
+            log(f"  {line}")
+            lines.append(f"• {line}")
+
+        send_slack(f"🏸 *【港区 空き枠検知（全 {len(slots)} 件）】*\n" + "\n".join(lines))
+
+    except Exception as e:
+        tb_short = "".join(traceback.format_exc().splitlines()[-4:])
+        log(f"【致命的エラー】予期せぬ例外が発生しました: {e}")
+        send_slack(
+            f"🚨 *【港区 予期せぬエラー発生】*\n"
+            f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"• *例外*: `{type(e).__name__}: {e}`\n"
+            f"• *トレース*: ```{tb_short}```"
+        )
+        raise
+    finally:
+        log("=== 巡回処理 終了 ===")
 
 
 if __name__ == "__main__":
