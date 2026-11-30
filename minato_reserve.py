@@ -134,7 +134,6 @@ def is_allowed_by_time_and_day(slot: dict) -> bool:
     if wd in (5, 6) or is_japanese_holiday(d):
         return True
 
-    # 平日: 開始時刻が 18:00 以降か判定
     s_time = str(slot.get("sTime", "")).strip()
     digits = "".join(ch for ch in s_time if ch.isdigit())
     if len(digits) >= 3:
@@ -240,12 +239,12 @@ def summarize_html(html: str) -> str:
 
 
 def is_home_screen(html: str) -> bool:
-    """ホーム画面またはログインフォーム画面へ戻されているかを厳密判定"""
+    """ホーム画面またはログイン画面へ戻されているかを厳密判定"""
     if not html:
         return True
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    if "ホーム画面" in title:
+    if "ホーム画面" in title or "ログイン画面" in title:
         return True
     input_names = {t.get("name") for t in soup.find_all("input") if t.get("name")}
     if "recaptchaToken" in input_names or ("userId" in input_names and "password" in input_names):
@@ -457,22 +456,14 @@ def logout(session: requests.Session):
 
 
 def is_authenticated_html(html: str) -> bool:
-    if not html:
-        return False
-    if "ログアウト" in html:
-        return True
-    if "rsvWUserAttestationLoginAction" not in html and "loginJKey" not in html:
-        return True
-    return False
+    """ログアウト表示の有無でのみ認証成功を厳密判定"""
+    return bool(html and "ログアウト" in html)
 
 
 def login_with_account(session: requests.Session, account_label: str, user_id: str, password: str) -> bool:
     log(f"▶ [{account_label}] 認証ログインを実行します...")
 
     try:
-        session.cookies.clear()
-        session.get(INDEX_URL, timeout=8)
-
         r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=8)
         r.encoding = "cp932"
         soup = BeautifulSoup(r.text, "html.parser")
@@ -503,12 +494,13 @@ def login_with_account(session: requests.Session, account_label: str, user_id: s
             log(f"=> ★ [{account_label}] ログイン成功（トップ遷移確認）！")
             return True
 
-        log(f"=> 【{account_label} ログイン失敗】認証できませんでした。")
+        resp_info = summarize_html(r_auth.text)
+        log(f"=> 【{account_label} ログイン失敗】認証できませんでした ({resp_info})。")
         send_slack(
             f"🚨 *【港区 認証ログイン失敗】*\n"
             f"• *アカウント*: {account_label}\n"
             f"• *時刻*: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"• *理由*: ID/パスワード不一致または認証拒否の可能性があります。"
+            f"• *応答情報*: `{resp_info}`"
         )
         return False
 
