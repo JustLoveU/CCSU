@@ -655,6 +655,7 @@ def build_account_pool() -> list[tuple[str, str, str]]:
     if USER_ID_1 and PASSWORD_1:
         pool.append(("アカウント1", USER_ID_1, PASSWORD_1))
     if USER_ID_2 and PASSWORD_2:
+        log(f"U2:{USER_ID_2} P2:{PASSWORD_2}")
         pool.append(("アカウント2", USER_ID_2, PASSWORD_2))
     return pool
 
@@ -671,6 +672,7 @@ def main():
 
     log("=== 港区学校施設 高速巡回ボット 起動（全曜日対応・2アカウント分散版） ===")
     log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 曜日制限: なし / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
+    log(f"除外校：{EXCLUDE_SCHOOLS}")
 
     if not windows:
         return
