@@ -32,7 +32,7 @@ jobs:
           RSV_USER_ID: ${{ secrets.MINATO_USER_ID }}
           RSV_USER_ID2: ${{ secrets.MINATO_USER_ID2 }}
           RSV_PASSWORD: ${{ secrets.MINATO_PASSWORD }}
-          RSV_PASSWORD2: ${{ secrets.MINATO_PASSWORD }}
+          RSV_PASSWORD2: ${{ secrets.MINATO_PASSWORD2 }}
           MINATO_BASE_URL: ${{ secrets.MINATO_BASE_URL }}
           MINATO_ALL_SCHOOLS: ${{ secrets.MINATO_ALL_SCHOOLS }}
           MINATO_EXCLUDE_SCHOOLS: ${{ secrets.MINATO_EXCLUDE_SCHOOLS }}
