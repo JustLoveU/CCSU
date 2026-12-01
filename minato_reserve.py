@@ -87,9 +87,35 @@ def is_japanese_holiday(d: date) -> bool:
     return False
 
 
+def parse_start_minutes(slot: dict) -> int | None:
+    """開始時刻を 0:00 からの経過分数（例: 18:00 -> 1080）に変換"""
+    s_jtime = str(slot.get("sJTime2", "")).strip()
+    m = re.search(r"(\d{1,2}):(\d{2})", s_jtime)
+    if m:
+        h, mins = int(m.group(1)), int(m.group(2))
+        if 0 <= h <= 23 and 0 <= mins <= 59:
+            return h * 60 + mins
+
+    s_time = str(slot.get("sTime", "")).strip()
+    m = re.search(r"(\d{1,2}):(\d{2})", s_time)
+    if m:
+        h, mins = int(m.group(1)), int(m.group(2))
+        if 0 <= h <= 23 and 0 <= mins <= 59:
+            return h * 60 + mins
+
+    digits = "".join(ch for ch in s_time if ch.isdigit())
+    if len(digits) in (3, 4):
+        hhmm = digits.zfill(4)
+        h, mins = int(hhmm[:2]), int(hhmm[2:4])
+        if 0 <= h <= 23 and 0 <= mins <= 59:
+            return h * 60 + mins
+
+    return None
+
+
 def is_allowed_by_time_and_day(slot: dict) -> bool:
     """
-    平日の予約前提条件: 18:00 以降の枠のみ
+    平日の条件: 18:00 以降の枠のみ
     ※土日祝は時間帯制限なし
     """
     use_ymd = str(slot.get("useYmd", "")).strip()
@@ -100,20 +126,8 @@ def is_allowed_by_time_and_day(slot: dict) -> bool:
     if wd in (5, 6) or is_japanese_holiday(d):
         return True
 
-    s_time = str(slot.get("sTime", "")).strip()
-    digits = "".join(ch for ch in s_time if ch.isdigit())
-    if len(digits) >= 3:
-        hhmm = int(digits[:4].ljust(4, "0"))
-        if hhmm >= 1800:
-            return True
-
-    s_jtime = str(slot.get("sJTime2", "")).strip()
-    if ":" in s_jtime:
-        hour_part = s_jtime.split(":", 1)[0].strip()
-        if hour_part.isdigit() and int(hour_part) >= 18:
-            return True
-
-    return False
+    start_mins = parse_start_minutes(slot)
+    return start_mins is not None and start_mins >= 18 * 60
 
 
 def get_weekday_priority(ymd_str: str) -> int:
