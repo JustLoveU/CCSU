@@ -116,7 +116,6 @@ def is_allowed_by_time_and_day(slot: dict) -> bool:
     平日の条件: 18:00 以降の枠のみ
     ※土日祝は時間帯制限なし
     """
-    return True
     use_ymd = str(slot.get("useYmd", "")).strip()
     if len(use_ymd) != 8 or not use_ymd.isdigit():
         return False
