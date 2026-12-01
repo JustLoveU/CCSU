@@ -2,7 +2,7 @@ name: minato-reservation
 
 on:
   schedule:
-    # JST 07:25
+    # JST 07:25 (UTC 19:25)
     - cron: "25 19 * * *"
   workflow_dispatch: # 手動実行ボタン
 
@@ -11,7 +11,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  reserve:
+  monitor:
     runs-on: ubuntu-latest
 
     steps:
@@ -25,24 +25,20 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install requests beautifulsoup4 python-dotenv
+          pip install requests python-dotenv jpholiday
 
-      - name: Run reservation bot
+      - name: Run Minato availability notifier
         env:
-          RSV_USER_ID: ${{ secrets.MINATO_USER_ID }}
-          RSV_PASSWORD: ${{ secrets.MINATO_PASSWORD }}
           MINATO_BASE_URL: ${{ secrets.MINATO_BASE_URL }}
           MINATO_ALL_SCHOOLS: ${{ secrets.MINATO_ALL_SCHOOLS }}
           MINATO_EXCLUDE_SCHOOLS: ${{ secrets.MINATO_EXCLUDE_SCHOOLS }}
           MINATO_PRIORITY_SCHOOLS: ${{ secrets.MINATO_PRIORITY_SCHOOLS }}
           SLACK_WEBHOOK_URL: ${{ secrets.TLSLACK_WEBHOOK_URL }}
-          
         run: |
           python minato_reserve.py
 
       - name: Upload debug output
         uses: actions/upload-artifact@v4
-        # 手動実行時、またはエラー発生時に output フォルダを保存して確認可能にする
         if: always()
         with:
           name: minato-debug-output
