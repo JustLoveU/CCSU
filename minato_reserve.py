@@ -14,7 +14,6 @@ from pathlib import Path
 
 import requests
 from requests.adapters import HTTPAdapter
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 try:
@@ -37,7 +36,11 @@ def extract_clean_url(raw_val: str) -> str:
 
 def parse_csv_env(key: str) -> list[str]:
     val = clean_env(key)
-    return [x.strip().strip('"').strip("'").strip() for x in val.split(",") if x.strip().strip('"').strip("'").strip()]
+    return [
+        x.strip().strip('"').strip("'").strip()
+        for x in val.split(",")
+        if x.strip().strip('"').strip("'").strip()
+    ]
 
 
 BASE_URL = extract_clean_url(clean_env("MINATO_BASE_URL"))
@@ -45,16 +48,9 @@ parsed_base = urllib.parse.urlparse(BASE_URL)
 ORIGIN_URL = f"{parsed_base.scheme}://{parsed_base.netloc}" if BASE_URL else ""
 
 INDEX_URL = f"{BASE_URL}/index.jsp"
-LOGIN_PAGE_URL = f"{BASE_URL}/rsvWTransUserLoginAction.do"
-LOGIN_URL = f"{BASE_URL}/rsvWUserAttestationLoginAction.do"
-LOGOUT_URL = f"{BASE_URL}/rsvWTransUserAttestationEndAction.do"
-
 SEARCH_URL = f"{BASE_URL}/rsvWOpeInstSrchVacantAction.do"
 DAILY_URL = f"{BASE_URL}/rsvWOpeUnreservedDailyAction.do"
 AJAX_URL = f"{BASE_URL}/rsvWOpeUnreservedSearchAjaxAction.do"
-
-USER_ID = clean_env("RSV_USER_ID") or clean_env("MINATO_USER_ID")
-PASSWORD = clean_env("RSV_PASSWORD") or clean_env("MINATO_PASSWORD")
 
 SLACK_WEBHOOK_URL = extract_clean_url(
     clean_env("SLACK_WEBHOOK_URL") or clean_env("TLSLACK_WEBHOOK_URL")
@@ -182,22 +178,13 @@ def send_slack(text: str):
         log("【警告】SLACK_WEBHOOK_URL が未設定のため通知をスキップします。")
         return
     try:
-        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=10)
+        res = requests.post(SLACK_WEBHOOK_URL, json={"text": text[:3900]}, timeout=8)
         if res.status_code == 200:
             log("=> ★ Slack通知を送信しました！")
         else:
             log(f"【エラー】Slack送信失敗 (HTTP {res.status_code}): {res.text}")
     except Exception as e:
         log(f"【エラー】Slack通信例外: {e}")
-
-
-def summarize_html(html: str) -> str:
-    if not html:
-        return "(空レスポンス)"
-    soup = BeautifulSoup(html, "html.parser")
-    title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
-    return f"title='{title}' / text='{body_text[:120]}'"
 
 
 def is_target_school(name: str) -> bool:
@@ -230,7 +217,7 @@ def get_school_priority(slot: dict) -> tuple:
 
 
 def extract_form_data(html: str) -> dict | None:
-    m = re.search(r'var formData = (\{.*?\});', html, re.S)
+    m = re.search(r"var formData = (\{.*?\});", html, re.S)
     if not m:
         return None
     return json.loads(m.group(1))
@@ -250,7 +237,7 @@ def fetch_all_slots_paged(session: requests.Session, form_data: dict, limit_max:
     while True:
         form_data["offset"] = offset
         encoded = urllib.parse.urlencode(form_data, doseq=True)
-        r_ajax = session.post(AJAX_URL, data=encoded, headers=headers, timeout=10)
+        r_ajax = session.post(AJAX_URL, data=encoded, headers=headers, timeout=8)
         r_ajax.encoding = "cp932"
         try:
             data = r_ajax.json()
@@ -290,8 +277,8 @@ def search_district_slots(session: requests.Session, area_bcd: str, daystart: st
         ("displayNoFrm", "pawab2000"),
         ("timezone", "9"),
     ]
-    session.post(SEARCH_URL, data=search_payload, timeout=10)
-    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=10)
+    session.post(SEARCH_URL, data=search_payload, timeout=8)
+    r_daily = session.post(DAILY_URL, data={"displayNo": "prwrc2000"}, timeout=8)
     r_daily.encoding = "cp932"
     form_data = extract_form_data(r_daily.text)
     if not form_data:
@@ -332,56 +319,6 @@ def scan_all_districts(session: requests.Session, windows: list[tuple[str, str]]
     return detected_slots
 
 
-def login_requests(session: requests.Session) -> tuple[bool, str]:
-    log("▶ [requests] 認証ログインを実行します...")
-    if not USER_ID or not PASSWORD:
-        msg = "ログイン失敗（IDまたはパスワードが空）"
-        log(f"=> {msg}")
-        return False, msg
-
-    try:
-        r = session.post(LOGIN_PAGE_URL, data={"displayNo": "pawab2000"}, timeout=10)
-        r.encoding = "cp932"
-        soup = BeautifulSoup(r.text, "html.parser")
-        jkey_tag = soup.find("input", {"name": "loginJKey"})
-        login_jkey = jkey_tag.get("value", "") if jkey_tag else ""
-
-        payload = [
-            ("userId", USER_ID),
-            ("password", PASSWORD),
-            ("fcflg", ""),
-            ("displayNo", "pawab2100"),
-            ("loginJKey", login_jkey),
-        ]
-        for ch in PASSWORD:
-            payload.append(("loginCharPass", ch))
-
-        r_auth = session.post(LOGIN_URL, data=payload, timeout=10)
-        r_auth.encoding = "cp932"
-
-        if "ログアウト" in r_auth.text:
-            msg = "ログイン成功"
-            log(f"=> ★ {msg}")
-            return True, msg
-
-        info = summarize_html(r_auth.text)
-        msg = f"ログイン失敗（{info}）"
-        log(f"=> {msg}")
-        return False, msg
-    except Exception as e:
-        msg = f"ログイン失敗（通信例外: {e}）"
-        log(f"=> {msg}")
-        return False, msg
-
-
-def logout_requests(session: requests.Session):
-    try:
-        session.post(LOGOUT_URL, data={"displayNo": "pawab2000"}, timeout=5)
-        log("=> ログアウト完了（セッション破棄）")
-    except Exception:
-        pass
-
-
 def main():
     if not BASE_URL or not ALL_SCHOOLS:
         log("【エラー】必須環境変数（MINATO_BASE_URL / MINATO_ALL_SCHOOLS）が未設定です。")
@@ -391,7 +328,7 @@ def main():
     start_disp = f"{start_ymd[:4]}-{start_ymd[4:6]}-{start_ymd[6:8]}"
     max_disp = f"{max_ymd[:4]}-{max_ymd[4:6]}-{max_ymd[6:8]}"
 
-    log("=== 港区学校施設 巡回＆通知ボット 起動 ===")
+    log("=== 港区学校施設 空き枠通知ボット 起動 ===")
     log(f"対象期間: {start_disp} 〜 {max_disp} ({len(windows)}区間) / 平日: 18:00以降 / 対象校: {len(ALL_SCHOOLS)}校 / 除外: {len(EXCLUDE_SCHOOLS)}校")
 
     if not windows:
@@ -406,7 +343,6 @@ def main():
         "Origin": ORIGIN_URL,
     })
 
-    logged_in = False
     try:
         session.get(INDEX_URL, timeout=8)
         slots = scan_all_districts(session, windows, start_ymd, max_ymd)
@@ -414,8 +350,6 @@ def main():
         if not slots:
             log("=> 全地区で対象枠はありませんでした。")
             return
-
-        logged_in, login_result_text = login_requests(session)
 
         lines = []
         for rank, s in enumerate(slots, 1):
@@ -428,11 +362,7 @@ def main():
             log(f"  {line}")
             lines.append(f"• {line}")
 
-        slack_text = (
-            f"🏸 *【港区 空き枠検知（全 {len(slots)} 件）】*\n"
-            f"• *ログイン結果*: {login_result_text}\n\n"
-            + "\n".join(lines)
-        )
+        slack_text = f"🏸 *【港区 空き枠検知（全 {len(slots)} 件）】*\n" + "\n".join(lines)
         send_slack(slack_text)
 
     except Exception as e:
@@ -446,8 +376,6 @@ def main():
         )
         raise
     finally:
-        if logged_in:
-            logout_requests(session)
         log("=== 巡回処理 終了 ===")
 
 
