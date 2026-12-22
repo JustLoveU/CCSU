@@ -296,49 +296,79 @@ def main():
             page.screenshot(path=str(DEBUG_DIR / "step6_shosai.png"), full_page=True)
 
             # ==========================================
-            # 6. 詳細申請画面
+            # 6. 詳細申請画面 (WgR_ShousaiShinsei)
             # ==========================================
             log("6. 詳細申請を入力")
-            purpose_select = page.locator('select').filter(has_text=PURPOSE_TEXT)
-            if purpose_select.count() > 0:
-                purpose_select.first.select_option(label=PURPOSE_TEXT)
-            else:
-                purpose_input = page.locator('input[type="text"][name*="Mokuteki"], input[type="text"][id*="mokuteki"]')
-                if purpose_input.count() > 0:
-                    purpose_input.first.fill(PURPOSE_TEXT)
-
-            ninzu_input = page.locator('input[name*="Ninzu"], input[id*="ninzu"], input[name*="ninzu"]')
+            # 利用人数（デフォルト12だが明示的に入力）
+            ninzu_input = page.locator('input[name="spinnerNinzu"]')
             if ninzu_input.count() > 0:
                 ninzu_input.first.fill(NUM_PEOPLE)
 
-            if len(chosen_slots) > 1:
-                same_cb = page.locator('label:has-text("複数同様"), label:has-text("同じ設定")')
-                if same_cb.count() > 0:
-                    same_cb.first.click()
+            # 使用目的：「バドミントン（学校）」のラジオボタンを選択
+            badminton_label = page.locator('label[for="radioMokuteki180"], label:has-text("バドミントン（学校）")')
+            if badminton_label.count() > 0:
+                badminton_label.first.click()
+            else:
+                raise Exception("使用目的「バドミントン（学校）」が見つかりませんでした。")
 
+            # 複数枠選択時の「まだ詳細申請をしていない他の申込も同じ申請内容にしますか？」→「はい」
+            copy_yes = page.locator('label[for="radioItemCopyYes"]')
+            if copy_yes.count() > 0 and copy_yes.is_visible():
+                log("「同じ申請内容にしますか？」→ はい を選択")
+                copy_yes.click()
+
+            # 「確定」ボタンをクリックして申込確認画面へ
             page.click('.navbar li.next a')
             page.wait_for_load_state("networkidle")
+            page.wait_for_timeout(1000)
 
             (DEBUG_DIR / "step7_kakunin.html").write_text(page.content(), encoding="utf-8")
             page.screenshot(path=str(DEBUG_DIR / "step7_kakunin.png"), full_page=True)
 
+            # エラーダイアログが出ていないかチェック（例：上限超過など）
+            err_dlg = page.locator('#messageDlg.failure, #messageDlg.info')
+            if err_dlg.count() > 0 and err_dlg.first.is_visible():
+                dlg_text = err_dlg.locator('div p').inner_text().strip()
+                msg = f"⚠️ *【目黒区 予約申込エラー（詳細申請）】*\n• *理由*: {dlg_text}\n• *対象*:\n{chosen_summary}"
+                log(msg)
+                send_slack(msg)
+                return
+
             if DRY_RUN:
-                msg = f"🧪 *【目黒区 DRY_RUN完了】*（予約確定は押していません）\n{chosen_summary}"
+                msg = f"🧪 *【目黒区 DRY_RUN完了】*（申込確認画面で停止しました）\n{chosen_summary}"
                 log(msg)
                 send_slack(msg)
                 return
 
             # ==========================================
-            # 7. 申込確認 -> 予約確定
+            # 7. 申込確認 -> 「申込」ボタンで最終確定
             # ==========================================
-            log("7. 予約を確定")
-            page.click('.navbar li.next a')
-            page.wait_for_load_state("networkidle")
+            log("7. 申込確認画面で最終申込を実行")
+            final_btn = page.locator('.navbar li.next a')
+            if final_btn.count() > 0:
+                log(f"ボタン押下: {final_btn.first.inner_text().strip()}")
+                final_btn.first.click()
+                page.wait_for_load_state("networkidle")
+                page.wait_for_timeout(1000)
 
             (DEBUG_DIR / "step8_kanryo.html").write_text(page.content(), encoding="utf-8")
             page.screenshot(path=str(DEBUG_DIR / "step8_kanryo.png"), full_page=True)
 
-            msg = f"🎉 *【目黒区 施設予約完了】*\n{chosen_summary}"
+            # 最終画面でエラーダイアログ（1日3枠上限など）が出た場合をキャッチ
+            err_dlg_final = page.locator('#messageDlg.failure')
+            if err_dlg_final.count() > 0 and err_dlg_final.first.is_visible():
+                dlg_text = err_dlg_final.locator('div p').inner_text().strip()
+                msg = f"⚠️ *【目黒区 予約確定エラー】*\n• *理由*: {dlg_text}\n• *対象*:\n{chosen_summary}"
+                log(msg)
+                send_slack(msg)
+                return
+
+            body_text = page.locator("body").inner_text()
+            if "完了" in body_text or "申込を受け付けました" in body_text or "受付番号" in body_text:
+                msg = f"🎉 *【目黒区 施設予約完了】*\n{chosen_summary}"
+            else:
+                msg = f"⚠️ *【目黒区 予約完了未確認】*\n完了キーワードが確認できませんでした。Artifactsの `step8_kanryo.png` を確認してください。\n{chosen_summary}"
+
             log(msg)
             send_slack(msg)
 
