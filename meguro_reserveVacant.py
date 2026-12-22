@@ -6,7 +6,7 @@ import re
 import json
 import traceback
 import urllib.request
-from datetime import datetime, date, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -17,23 +17,23 @@ def clean_env(key: str, default: str = "") -> str:
     return os.getenv(key, default).strip().strip('"').strip("'").strip()
 
 
-BASE_URL = clean_env("MEGURO_BASE_URL")
+BASE_URL = clean_env("MEGURO_BASE_URL").rstrip("/")
+LOGIN_URL = f"{BASE_URL}/Home/WgR_Login"
 USER_ID = clean_env("MEGURO_USER_ID")
 USER_PW = clean_env("MEGURO_USER_PW")
 SLACK_WEBHOOK_URL = clean_env("SLACK_WEBHOOK_URL")
 DRY_RUN = clean_env("DRY_RUN", "false").lower() == "true"
-LOGIN_URL = f"{BASE_URL}/Home/WgR_Login"
 
 # 予約入力値
 PURPOSE_TEXT = "バドミントン"
 NUM_PEOPLE = "12"
-MAX_SLOTS_PER_RUN = 3  # 同一操作日の上限コマ数
+MAX_SLOTS_PER_RUN = int(clean_env("MAX_SLOTS_PER_RUN", "3"))  # 1日あたりの上限コマ数（変更可能）
 
-# 対象3校（施設コードと優先順位）
+# 対象3校（施設コード・優先順位・体育館の部屋コード）
 TARGET_SCHOOLS = {
-    "093": {"checkbox_id": "checkShisetsu963093", "name": "大鳥中学校", "rank": 1},
-    "091": {"checkbox_id": "checkShisetsu963091", "name": "田道小学校", "rank": 2},
-    "089": {"checkbox_id": "checkShisetsu963089", "name": "下目黒小学校", "rank": 3},
+    "093": {"checkbox_id": "checkShisetsu963093", "name": "大鳥中学校", "rank": 1, "gym_room": "04"},
+    "091": {"checkbox_id": "checkShisetsu963091", "name": "田道小学校", "rank": 2, "gym_room": "05"},
+    "089": {"checkbox_id": "checkShisetsu963089", "name": "下目黒小学校", "rank": 3, "gym_room": "06"},
 }
 
 # 2026-2028 祝日データ
@@ -88,21 +88,19 @@ def get_date_rank(date_str: str) -> int:
     wd = dt.weekday()  # 0:月 ... 6:日
     if date_str in HOLIDAYS or wd >= 5:
         return 1  # 土日祝
-    if wd == 2:
-        return 2  # 水
-    if wd == 4:
-        return 3  # 金
-    return 4      # 月火木
+    return 2      # 平日
 
 
-def get_slot_priority(school_rank: int, date_str: str, start_time_str: str) -> tuple | None:
+def get_slot_priority(school_code: str, date_str: str, start_time_str: str) -> tuple | None:
     """
-    優先順位タプル (時間枠優先度, 学校優先度, 日付) を返す。
-    1: 土日祝の午後 (12:00〜18:00未満)
-    2: 土日祝の夜 (18:00以降)
-    3: 水曜日の夜
-    4: 金曜日の夜
-    5: 月火木の夜
+    優先順位:
+      1: 大鳥中・田道小 の土日祝 午後 (12:00〜18:00未満)
+      2: 下目黒小 の土日祝 午後
+      3: 大鳥中・田道小 の土日祝 夜 (18:00以降)
+      4: 下目黒小 の土日祝 夜
+      5: 大鳥中 の平日 夜
+      6: 田道小 の平日 夜
+      7: 下目黒小 の平日 夜
     """
     dt = datetime.strptime(date_str, "%Y-%m-%d")
     wd = dt.weekday()
@@ -116,22 +114,26 @@ def get_slot_priority(school_rank: int, date_str: str, start_time_str: str) -> t
     is_afternoon = (12 * 60) <= time_val < (18 * 60)
     is_night = time_val >= (18 * 60)
 
-    time_rank = None
-    if is_hol and is_afternoon:
-        time_rank = 1
-    elif is_hol and is_night:
-        time_rank = 2
-    elif wd == 2 and is_night:
-        time_rank = 3
-    elif wd == 4 and is_night:
-        time_rank = 4
-    elif wd in (0, 1, 3) and is_night:
-        time_rank = 5
+    is_top2 = school_code in ("093", "091")  # 大鳥中・田道小
+    school_rank = TARGET_SCHOOLS[school_code]["rank"]
 
-    if time_rank is None:
+    tier = None
+    if is_hol and is_afternoon:
+        tier = 1 if is_top2 else 2
+    elif is_hol and is_night:
+        tier = 3 if is_top2 else 4
+    elif (not is_hol) and is_night:
+        if school_code == "093":
+            tier = 5
+        elif school_code == "091":
+            tier = 6
+        elif school_code == "089":
+            tier = 7
+
+    if tier is None:
         return None
 
-    return (time_rank, school_rank, date_str)
+    return (tier, school_rank, date_str, start_time_str)
 
 
 def main():
@@ -154,18 +156,13 @@ def main():
             # ==========================================
             log("1. トップページへアクセスしてセッション開始")
             page.goto(BASE_URL, wait_until="networkidle")
-            log(f"Top URL: {page.url}")
 
             login_btn = page.locator('a:has-text("ログイン"), input[value*="ログイン"]')
             if login_btn.count() > 0:
-                log("トップページのログインボタンをクリックします")
                 login_btn.first.click()
                 page.wait_for_load_state("networkidle")
             elif "WgR_Login" not in page.url:
                 page.goto(LOGIN_URL, wait_until="networkidle")
-
-            log(f"Login Page URL: {page.url}")
-            page.screenshot(path=str(DEBUG_DIR / "step1_login.png"), full_page=True)
 
             page.wait_for_selector('label[for="shukai"]', timeout=15000)
             page.click('label[for="shukai"]')
@@ -173,10 +170,7 @@ def main():
             page.fill('#userID', USER_ID)
             page.fill('#passWord', USER_PW)
             page.click('li.next.login a')
-            page.wait_for_load_state("networkidle")
-
-            if "WgR_Login" in page.url:
-                raise Exception("ログイン失敗: ID/PW または画面遷移を確認してください。")
+            page.wait_for_selector('#category_14', timeout=20000)
             log("=> ★ ログイン成功！")
 
             # ==========================================
@@ -184,7 +178,7 @@ def main():
             # ==========================================
             log("2. 学校施設を選択")
             page.click('#category_14')
-            page.wait_for_load_state("networkidle")
+            page.wait_for_selector('#btnNext', timeout=20000)
 
             # ==========================================
             # 3. 施設検索 (WgR_ShisetsuKensaku) -> 3校選択
@@ -199,7 +193,7 @@ def main():
                 page.click(f'label[for="{info["checkbox_id"]}"]')
 
             page.click('#btnNext')
-            page.wait_for_load_state("networkidle")
+            page.wait_for_selector('#dpStartDate', timeout=20000)
 
             # ==========================================
             # 4. 施設別空き状況 (WgR_ShisetsubetsuAkiJoukyou)
@@ -210,7 +204,9 @@ def main():
             page.click('label[for="radioPeriod1month"]')
             page.click('#btnHyoji')
             page.wait_for_load_state("networkidle")
+            page.wait_for_timeout(1500)
 
+            # 体育館の空き（○ or △）セルのみ収集
             checkboxes = page.locator('input[type="checkbox"][name="checkdate"]')
             candidates = []
             for i in range(checkboxes.count()):
@@ -218,38 +214,38 @@ def main():
                 cb_id = cb.get_attribute("id")
                 val = cb.get_attribute("value") or ""
                 label = page.locator(f'label[for="{cb_id}"]').inner_text().strip()
-                if label in ("○", "△") and len(val) >= 11:
+                if label in ("○", "△") and len(val) >= 13:
                     yyyymmdd = val[:8]
                     school_code = val[8:11]
-                    if school_code in TARGET_SCHOOLS:
+                    room_code = val[11:13]
+                    if school_code in TARGET_SCHOOLS and room_code == TARGET_SCHOOLS[school_code]["gym_room"]:
                         d_str = f"{yyyymmdd[:4]}-{yyyymmdd[4:6]}-{yyyymmdd[6:8]}"
                         s_rank = TARGET_SCHOOLS[school_code]["rank"]
                         d_rank = get_date_rank(d_str)
                         candidates.append(((d_rank, s_rank, d_str), cb_id, d_str, TARGET_SCHOOLS[school_code]["name"]))
 
             if not candidates:
-                msg = f"ℹ️ {start_date} からの1ヶ月間で、対象3校に予約可能な空き枠（○/△）はありませんでした。"
+                msg = f"ℹ️ {start_date} からの1ヶ月間で、対象3校の体育館に予約可能な空き枠（○/△）はありませんでした。"
                 log(msg)
                 send_slack(msg)
                 return
 
             candidates.sort(key=lambda x: x[0])
             selected_days = candidates[:10]
-            log(f"選択する日付セル: {len(selected_days)}件")
+            log(f"選択する体育館の日付セル: {len(selected_days)}件")
             for _, cb_id, d_str, s_name in selected_days:
                 log(f"  - {s_name} {d_str}")
                 page.click(f'label[for="{cb_id}"]')
 
+            # 次へ進む → 時間帯別空き状況画面が出るまで確実に待つ
             page.click('li.next a')
-            page.wait_for_load_state("networkidle")
+            page.wait_for_selector('input[name="checktime"], h2:has-text("時間帯別空き状況")', timeout=25000)
 
-            # デバッグ保存
             (DEBUG_DIR / "step5_jikan.html").write_text(page.content(), encoding="utf-8")
             page.screenshot(path=str(DEBUG_DIR / "step5_jikan.png"), full_page=True)
 
             # ==========================================
             # 5. 時間帯別空き状況 (WgR_JikantaibetsuAkiJoukyou)
-            #    value例: "0910520270111  12:00～15:00"
             # ==========================================
             log("5. 時間帯別空き状況を解析中...")
             slot_candidates = []
@@ -266,7 +262,6 @@ def main():
                 if "○" not in label_text:
                     continue
 
-                # 正規表現で 学校コード(3桁)・部屋コード(2桁)・日付(8桁)・時間 を抽出
                 m = re.match(r"^(\d{3})(\d{2})(\d{8})\s+(\d{1,2}:\d{2})～(\d{1,2}:\d{2})", val.strip())
                 if not m:
                     continue
@@ -276,10 +271,9 @@ def main():
                     continue
 
                 d_str = f"{yyyymmdd[:4]}-{yyyymmdd[4:6]}-{yyyymmdd[6:8]}"
-                s_info = TARGET_SCHOOLS[school_code]
-                score = get_slot_priority(s_info["rank"], d_str, start_t)
+                score = get_slot_priority(school_code, d_str, start_t)
                 if score is not None:
-                    slot_candidates.append((score, cb_id, s_info["name"], d_str, f"{start_t}～{end_t}"))
+                    slot_candidates.append((score, cb_id, TARGET_SCHOOLS[school_code]["name"], d_str, f"{start_t}～{end_t}"))
 
             if not slot_candidates:
                 msg = "ℹ️ 対象時間帯の優先順位に合致する空き枠（○）はありませんでした。"
@@ -296,7 +290,7 @@ def main():
                 page.click(f'label[for="{cb_id}"]')
 
             page.click('li.next a')
-            page.wait_for_load_state("networkidle")
+            page.wait_for_selector('h2:has-text("詳細申請"), select, input[name*="Ninzu"]', timeout=25000)
 
             (DEBUG_DIR / "step6_shosai.html").write_text(page.content(), encoding="utf-8")
             page.screenshot(path=str(DEBUG_DIR / "step6_shosai.png"), full_page=True)
