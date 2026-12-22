@@ -145,11 +145,11 @@ def main():
         )
         page = context.new_page()
 
-        # 高速化: 画像・フォント・CSSをブロック
+        # 画像・フォント・動画のみブロック（CSSは読み込むことでレイアウト崩れ・クリック遮断を防止）
         page.route(
             "**/*",
             lambda route: route.abort()
-            if route.request.resource_type in ("image", "font", "stylesheet", "media")
+            if route.request.resource_type in ("image", "font", "media")
             else route.continue_(),
         )
 
@@ -197,44 +197,21 @@ def main():
             # 4. 施設別空き状況
             start_date = get_next_month_first_day()
             log(f"4. 施設別空き状況を表示: {start_date} から1ヶ月")
-            page.fill('#dpStartDate', start_date)
-            page.click('label[for="radioPeriod1month"]')
+            # カレンダーポップアップに邪魔されず直接値をセットして「1ヶ月」を選択
+            page.evaluate(
+                """(d) => {
+                    const input = document.querySelector('#dpStartDate');
+                    if (input) { input.value = d; input.blur(); }
+                    const radio = document.querySelector('#radioPeriod1month');
+                    if (radio) { radio.checked = true; }
+                    const dp = document.querySelector('#ui-datepicker-div');
+                    if (dp) { dp.style.display = 'none'; }
+                }""",
+                start_date,
+            )
             with page.expect_navigation(wait_until="domcontentloaded"):
                 page.click('#btnHyoji')
             page.wait_for_selector('input[type="checkbox"][name="checkdate"]', timeout=15000)
-
-            checkboxes = page.locator('input[type="checkbox"][name="checkdate"]')
-            candidates = []
-            for i in range(checkboxes.count()):
-                cb = checkboxes.nth(i)
-                cb_id = cb.get_attribute("id")
-                val = cb.get_attribute("value") or ""
-                label = page.locator(f'label[for="{cb_id}"]').inner_text().strip()
-                if label in ("○", "△") and len(val) >= 13:
-                    yyyymmdd, school_code, room_code = val[:8], val[8:11], val[11:13]
-                    if school_code in TARGET_SCHOOLS and room_code == TARGET_SCHOOLS[school_code]["gym_room"]:
-                        d_str = f"{yyyymmdd[:4]}-{yyyymmdd[4:6]}-{yyyymmdd[6:8]}"
-                        candidates.append(
-                            ((get_date_rank(d_str), TARGET_SCHOOLS[school_code]["rank"], d_str),
-                             cb_id, d_str, TARGET_SCHOOLS[school_code]["name"])
-                        )
-
-            if not candidates:
-                msg = f"ℹ️ {start_date} からの1ヶ月間で、対象3校の体育館に予約可能な空き枠（○/△）はありませんでした。"
-                log(msg)
-                send_slack(msg)
-                return
-
-            candidates.sort(key=lambda x: x[0])
-            selected_days = candidates[:10]
-            log(f"選択する体育館の日付セル: {len(selected_days)}件")
-            for _, cb_id, d_str, s_name in selected_days:
-                log(f"  - {s_name} {d_str}")
-                page.locator(f'#{cb_id}').evaluate("el => { el.checked = true; }")
-
-            with page.expect_navigation(wait_until="domcontentloaded"):
-                page.click('.navbar li.next a')
-            page.wait_for_selector('input[name="checktime"], h2:has-text("時間帯別空き状況")', timeout=20000)
 
             # 5. 時間帯別空き状況
             log("5. 時間帯別空き状況を解析中...")
