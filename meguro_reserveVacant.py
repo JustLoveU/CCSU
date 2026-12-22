@@ -317,11 +317,16 @@ def main():
 
             # 7. 申込確認 -> 最終申込
             log("7. 申込確認画面で最終申込を実行")
-            final_btn = page.locator('.navbar li.next a')
-            if final_btn.count() > 0:
-                log(f"ボタン押下: {final_btn.first.inner_text().strip()}")
-                with page.expect_navigation(wait_until="domcontentloaded"):
-                    final_btn.first.click()
+            final_btn = page.locator('ul.request input.btnBlue, .navbar li.next a')
+            if final_btn.count() == 0:
+                msg = f"⚠️ *【目黒区 予約確定エラー】*\n• *理由*: 申込ボタンが見つかりませんでした。\n• *対象*:\n{chosen_summary}"
+                log(msg)
+                send_slack(msg)
+                return
+
+            log("「申込」ボタンを押下します")
+            with page.expect_navigation(wait_until="domcontentloaded"):
+                final_btn.first.click()
 
             (DEBUG_DIR / "step8_kanryo.html").write_text(page.content(), encoding="utf-8")
 
@@ -333,7 +338,9 @@ def main():
                 return
 
             body_text = page.locator("body").inner_text()
-            if any(k in body_text for k in ("完了", "申込を受け付けました", "受付番号")):
+            if "まだ申込は完了していません" in body_text:
+                msg = f"⚠️ *【目黒区 予約確定失敗】*\n申込確認画面から進めませんでした（1日3枠上限等の可能性）。`step8_kanryo.html` を確認してください。\n{chosen_summary}"
+            elif any(k in body_text for k in ("申込を受け付けました", "予約を受け付けました", "受付番号", "申込完了")):
                 msg = f"🎉 *【目黒区 施設予約完了】*\n{chosen_summary}"
             else:
                 msg = f"⚠️ *【目黒区 予約完了未確認】*\n完了キーワードが確認できませんでした。`step8_kanryo.html` を確認してください。\n{chosen_summary}"
@@ -356,6 +363,17 @@ def main():
             send_slack(err_msg)
             raise
         finally:
+            # 終了時にログアウト（セッション破棄）
+            try:
+                logout_btn = page.locator('#btnConfirm')
+                if page.locator('a[href="#logoutConfirm"]').count() > 0:
+                    page.locator('a[href="#logoutConfirm"]').first.click()
+                    logout_btn.wait_for(state="visible", timeout=3000)
+                    with page.expect_navigation(wait_until="domcontentloaded", timeout=5000):
+                        logout_btn.click()
+                    log("=> ログアウト完了")
+            except Exception:
+                pass
             browser.close()
 
 
