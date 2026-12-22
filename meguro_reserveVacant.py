@@ -238,7 +238,7 @@ def main():
                 page.click(f'label[for="{cb_id}"]')
 
             # 次へ進む → 時間帯別空き状況画面が出るまで確実に待つ
-            page.click('li.next a')
+            page.click('.navbar li.next a')
             page.wait_for_selector('input[name="checktime"], h2:has-text("時間帯別空き状況")', timeout=25000)
 
             (DEBUG_DIR / "step5_jikan.html").write_text(page.content(), encoding="utf-8")
@@ -289,7 +289,7 @@ def main():
             for _, cb_id, _, _, _ in chosen_slots:
                 page.click(f'label[for="{cb_id}"]')
 
-            page.click('li.next a')
+            page.click('.navbar li.next a')
             page.wait_for_selector('h2:has-text("詳細申請"), select, input[name*="Ninzu"]', timeout=25000)
 
             (DEBUG_DIR / "step6_shosai.html").write_text(page.content(), encoding="utf-8")
@@ -316,7 +316,7 @@ def main():
                 if same_cb.count() > 0:
                     same_cb.first.click()
 
-            page.click('li.next a')
+            page.click('.navbar li.next a')
             page.wait_for_load_state("networkidle")
 
             (DEBUG_DIR / "step7_kakunin.html").write_text(page.content(), encoding="utf-8")
@@ -332,7 +332,7 @@ def main():
             # 7. 申込確認 -> 予約確定
             # ==========================================
             log("7. 予約を確定")
-            page.click('li.next a')
+            page.click('.navbar li.next a')
             page.wait_for_load_state("networkidle")
 
             (DEBUG_DIR / "step8_kanryo.html").write_text(page.content(), encoding="utf-8")
