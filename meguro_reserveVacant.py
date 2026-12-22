@@ -363,17 +363,14 @@ def main():
             send_slack(err_msg)
             raise
         finally:
-            # 終了時にログアウト（セッション破棄）
+            # 終了時に確実にログアウト（ポップアップが開いていても直接PostBack）
             try:
-                logout_btn = page.locator('#btnConfirm')
-                if page.locator('a[href="#logoutConfirm"]').count() > 0:
-                    page.locator('a[href="#logoutConfirm"]').first.click()
-                    logout_btn.wait_for(state="visible", timeout=3000)
+                if page.locator('input[id="btnConfirm"], a[href="#logoutConfirm"]').count() > 0:
                     with page.expect_navigation(wait_until="domcontentloaded", timeout=5000):
-                        logout_btn.click()
+                        page.evaluate("if (typeof __doPostBack === 'function') { __doPostBack('logout', ''); }")
                     log("=> ログアウト完了")
-            except Exception:
-                pass
+            except Exception as e:
+                log(f"=> ログアウト処理スキップ/例外: {e}")
             browser.close()
 
 
