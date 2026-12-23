@@ -174,11 +174,15 @@ def main():
             page.wait_for_selector('#category_14', timeout=15000)
             log("=> ★ ログイン成功！")
 
-            # 2. 学校施設
+            # 2. 学校施設（未読メッセージ等のモーダルに邪魔されないよう直接PostBack）
             log("2. 学校施設を選択")
             with page.expect_navigation(wait_until="domcontentloaded"):
-                page.click('#category_14')
+                page.evaluate("__doPostBack('ssCategory', '14')")
             page.wait_for_selector('#btnNext', timeout=15000)
+            # 表示中のremodalダイアログがあれば閉じる
+            close_btn = page.locator('.remodal-overlay[style*="display: block"] .remodal-close')
+            if close_btn.count() > 0:
+                close_btn.first.click()
 
             # 3. 対象3校を選択
             log("3. 対象3校を選択")
